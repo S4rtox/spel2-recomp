@@ -22,6 +22,7 @@ if(TARGET spel2_lifted)
     src/hle/msvcp140_gaps.cpp
     src/hle/steam_stub.cpp
     src/hle/discord_stub.cpp
+    src/hle/dxgi_stub.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
   target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
