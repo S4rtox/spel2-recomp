@@ -29,6 +29,7 @@ if(TARGET spel2_lifted)
     src/hle/steam_stub.cpp
     src/hle/discord_stub.cpp
     src/hle/fmod_bridge.cpp
+    src/hle/input_sdl3.cpp
     src/hle/gfx/d3d11_dxvk.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
@@ -37,8 +38,6 @@ if(TARGET spel2_lifted)
   target_link_libraries(spel2_recomp PRIVATE
     recomp_win32
     recomp_ucrt
-    recomp_xinput
-    recomp_dinput8
     recomp_dbghelp
     PkgConfig::DXVK_D3D11
     PkgConfig::DXVK_DXGI
