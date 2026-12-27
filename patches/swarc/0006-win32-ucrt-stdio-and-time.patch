@@ -1,0 +1,183 @@
+--- a/platforms/win32/src/win32/ucrt.h	2026-12-27 02:27:06.158272863 -0600
++++ b/platforms/win32/src/win32/ucrt.h	2026-12-27 14:12:26.772455035 -0600
+@@ -1,6 +1,8 @@
+ #pragma once
+ // Shared between the UCRT's HLE files (ucrt.cpp, ucrt_stdio.cpp).
+ 
++#include <string>
++
+ #include "runtime/guest_memory.h"
+ 
+ namespace recomp::hle {
+@@ -8,4 +10,7 @@
+ // The calling guest thread's errno (an int in guest memory: _errno()).
+ gaddr GuestErrno();
+ 
++// Opens a guest FILE* tracked in ucrt_stdio's stream table (used by _Fiopen).
++gaddr OpenUcrtFile(const std::string& guest_path, const std::string& mode);
++
+ }  // namespace recomp::hle
+--- a/platforms/win32/src/win32/ucrt_stdio.cpp	2026-12-27 02:27:06.158272863 -0600
++++ b/platforms/win32/src/win32/ucrt_stdio.cpp	2026-12-27 14:12:26.772555104 -0600
+@@ -13,6 +13,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ 
+@@ -30,15 +31,22 @@
+   FILE* f = nullptr;
+   bool text = false;
+   bool owned = true;  // fclose closes it (not stdin/out/err)
++  std::shared_ptr<std::recursive_mutex> lock = std::make_shared<std::recursive_mutex>();
+ };
+ 
+ std::recursive_mutex g_streams_mu;
+ std::map<gaddr, Stream> g_streams;  // by guest FILE*
+ 
+ gaddr NewStream(FILE* f, bool text, bool owned) {
+-  gaddr p = HeapAllocProcess(16, true);
+-  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
+-  g_streams[p] = {f, text, owned};
++  // 32 bytes: fp+0x00 _base (char*), fp+0x08 _ptr (char*), fp+0x10 _cnt (int),
++  // all zero so _get_stream_buffer_pointers keeps guest basic_filebuf on slow path.
++  gaddr p = HeapAllocProcess(32, true);
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  Stream s;
++  s.f = f;
++  s.text = text;
++  s.owned = owned;
++  g_streams[p] = std::move(s);
+   return p;
+ }
+ 
+@@ -443,11 +451,17 @@
+     g_streams.erase(fp);
+     return 0;
+   }
+-  s = {f, text, true};
++  s.f = f;
++  s.text = text;
++  s.owned = true;
+   return fp;
+ }
+ }  // namespace
+ 
++gaddr OpenUcrtFile(const std::string& guest_path, const std::string& mode) {
++  return Open(guest_path, mode);
++}
++
+ HLE64("ucrtbase.dll", fopen, kCdecl) { return Open(GStr(Arg(c, 0)), GStr(Arg(c, 1))); }
+ HLE64("ucrtbase.dll", _wfopen, kCdecl) {
+   return Open(NarrowPath(GWStr(Arg(c, 0))), win32::Narrow(GWStr(Arg(c, 1))));
+@@ -568,4 +582,77 @@
+   return 0;
+ }
+ 
++HLE64("ucrtbase.dll", _get_stream_buffer_pointers, kCdecl) {
++  const gaddr fp = Arg(c, 0);
++  if (!Find(fp)) return 0;
++  if (gaddr base = Arg(c, 1)) Wr64(base, fp + 0x00);
++  if (gaddr ptr = Arg(c, 2)) Wr64(ptr, fp + 0x08);
++  if (gaddr cnt = Arg(c, 3)) Wr64(cnt, fp + 0x10);
++  return 1;
++}
++
++HLE64("ucrtbase.dll", fgetc, kCdecl) {
++  Stream& s = Must(Arg(c, 0), "fgetc");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  return uint64_t(int64_t(GetC(s)));
++}
++
++HLE64("ucrtbase.dll", ungetc, kCdecl) {
++  int ch = int(Arg(c, 0));
++  Stream& s = Must(Arg(c, 1), "ungetc");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  return uint64_t(int64_t(std::ungetc(ch, s.f)));
++}
++
++HLE64("ucrtbase.dll", fgetpos, kCdecl) {
++  Stream& s = Must(Arg(c, 0), "fgetpos");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  off_t pos = ftello(s.f);
++  if (pos < 0) {
++    Wr32(GuestErrno(), uint32_t(errno));
++    return uint64_t(int64_t(-1));
++  }
++  Wr64(Arg(c, 1), uint64_t(pos));
++  return 0;
++}
++
++HLE64("ucrtbase.dll", fsetpos, kCdecl) {
++  Stream& s = Must(Arg(c, 0), "fsetpos");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  int64_t pos = int64_t(Rd64(Arg(c, 1)));
++  if (fseeko(s.f, off_t(pos), SEEK_SET) != 0) {
++    Wr32(GuestErrno(), uint32_t(errno));
++    return uint64_t(int64_t(-1));
++  }
++  return 0;
++}
++
++HLE64("ucrtbase.dll", setvbuf, kCdecl) {
++  Stream& s = Must(Arg(c, 0), "setvbuf");
++  std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++  // Never pass a guest buffer pointer to host libc.
++  (void)s;
++  return 0;
++}
++
++HLE64("ucrtbase.dll", _lock_file, kCdecl) {
++  std::shared_ptr<std::recursive_mutex> lk;
++  {
++    std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++    lk = Must(Arg(c, 0), "_lock_file").lock;
++  }
++  lk->lock();
++  return 0;
++}
++
++HLE64("ucrtbase.dll", _unlock_file, kCdecl) {
++  std::shared_ptr<std::recursive_mutex> lk;
++  {
++    std::lock_guard<std::recursive_mutex> l(g_streams_mu);
++    lk = Must(Arg(c, 0), "_unlock_file").lock;
++  }
++  lk->unlock();
++  return 0;
++}
++
+ }  // namespace recomp::hle
+--- a/platforms/win32/src/win32/ucrt_time.cpp	2026-12-27 02:27:06.158272863 -0600
++++ b/platforms/win32/src/win32/ucrt_time.cpp	2026-12-27 14:12:26.772603415 -0600
+@@ -115,6 +115,28 @@
+   return TmBuffer();
+ }
+ 
++HLE64("ucrtbase.dll", _gmtime64, kCdecl) {
++  int64_t t = int64_t(Rd64(Arg(c, 0)));
++  if (t < 0 || t > kMaxTime64) {
++    Fail(EINVAL);
++    return 0;
++  }
++  PutTm(TmBuffer(), Utc(t));
++  return TmBuffer();
++}
++
++HLE64("ucrtbase.dll", _mktime64, kCdecl) {
++  gaddr p = Arg(c, 0);
++  std::tm t = GetTm(p);
++  int64_t r = int64_t(timegm(&t)) - LocalOffset();
++  if (r < 0 || r > kMaxTime64) {
++    Fail(EINVAL);
++    return uint64_t(-1);
++  }
++  PutTm(p, Local(r));
++  return uint64_t(r);
++}
++
+ // _gmtime64_s(tm*, const __time64_t*): 0 or EINVAL (the tm then all -1).
+ HLE64("ucrtbase.dll", _gmtime64_s, kCdecl) {
+   gaddr out = Arg(c, 0), tp = Arg(c, 1);
