@@ -18,6 +18,7 @@ if(TARGET spel2_lifted)
     src/hle/win32_fs.cpp
     src/hle/win32_gaps.cpp
     src/hle/ucrt_gaps.cpp
+    src/hle/vcruntime_gaps.cpp
     src/hle/discord_stub.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
