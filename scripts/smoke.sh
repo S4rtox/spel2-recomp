@@ -90,15 +90,15 @@ if [[ -f "$SPEL2_EXE" ]]; then
   fi
   echo "  ldd: all shared libraries resolved"
 
-  echo "Headless boot check (must reach D3D11CreateDevice*):"
-  BOOT_LOG="$(timeout 30s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 SDL_AUDIODRIVER=dummy SPEL2_BACKGROUND=1 "$SPEL2_BIN" 2>&1 || true)"
-  echo "$BOOT_LOG" | grep -E '^\[|^warning:|^FATAL:' || true
-  if ! echo "$BOOT_LOG" | grep -qE '\[UNIMPL\] d3d11\.dll!D3D11CreateDevice(AndSwapChain)?'; then
-    echo "ERROR: headless boot did not reach d3d11.dll!D3D11CreateDevice*" >&2
-    echo "$BOOT_LOG" >&2
+  echo "Headless boot check (must present 5 frames via dxvk-native + Lavapipe):"
+  BOOT_LOG="$(timeout 90s xvfb-run -a env SPEL2_MAX_FRAMES=5 DXVK_WSI_DRIVER=SDL3 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy SPEL2_BACKGROUND=1 "$SPEL2_BIN" --game-dir "$(dirname "$SPEL2_EXE")" 2>&1)"
+  echo "$BOOT_LOG" | grep -E '^\[|^warning:|^FATAL:' | tail -n 40 || true
+  if ! echo "$BOOT_LOG" | grep -q '\[dxgi\] Present frame 5'; then
+    echo "ERROR: headless boot did not present 5 frames" >&2
+    echo "$BOOT_LOG" | tail -n 80 >&2
     exit 1
   fi
-  echo "  headless boot: reached d3d11.dll!D3D11CreateDevice*"
+  echo "  headless boot: presented 5 frames cleanly via dxvk-native"
 else
   echo "SKIP: $SPEL2_EXE not mounted (CI / no-game mode)"
 fi
