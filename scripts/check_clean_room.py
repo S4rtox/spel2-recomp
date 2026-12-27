@@ -63,6 +63,9 @@ FORBIDDEN_EXTENSIONS = {
     ".lib",
     ".obj",
     ".a",
+    ".gz",
+    ".tgz",
+    ".zip",
 }
 
 SO_VERSIONED_RE = re.compile(r"\.so\.\d")
@@ -77,6 +80,7 @@ FORBIDDEN_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
     (b"DDS ", "DirectDraw Surface (DDS) texture header"),
     (b"\x03\x02\x23\x07", "SPIR-V binary header (little-endian)"),
     (b"\x07\x23\x02\x03", "SPIR-V binary header (big-endian)"),
+    (b"\x1f\x8b", "GZIP archive header"),
 )
 
 

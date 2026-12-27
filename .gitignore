@@ -8,6 +8,8 @@ generated/
 .empty_input/
 .empty_fmod/
 .env
+fmodstudioapi*
+spel2_recomp_*.log
 
 # Game binaries, proprietary SDKs, assets, & shaders
 *.exe
@@ -22,6 +24,9 @@ generated/
 *.spv
 *.dxbc
 *.hlsl
+*.tar.gz
+*.tgz
+*.zip
 
 # Python / tooling / OS caches
 __pycache__/
