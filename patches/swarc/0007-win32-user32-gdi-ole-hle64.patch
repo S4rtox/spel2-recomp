@@ -1,0 +1,623 @@
+diff --git a/platforms/win32/src/win32/advapi32.cpp b/platforms/win32/src/win32/advapi32.cpp
+index 2b4ea5b..f3060a2 100644
+--- a/platforms/win32/src/win32/advapi32.cpp
++++ b/platforms/win32/src/win32/advapi32.cpp
+@@ -217,8 +217,8 @@ HLE("advapi32.dll", GetUserNameA, 2) {
+ // ---- ole32 ------------------------------------------------------------------
+ 
+ HLE("ole32.dll", CoInitialize, 1) { return 0; }  // S_OK
+-HLE("ole32.dll", CoInitializeEx, 2) { return 0; }
+-HLE("ole32.dll", CoUninitialize, 0) { return 0; }
++HLE64("ole32.dll", CoInitializeEx, 2) { return 0; }
++HLE64("ole32.dll", CoUninitialize, 0) { return 0; }
+ 
+ // The COM task allocator: the process heap (a NULL free is a no-op).
+ HLE64("ole32.dll", CoTaskMemAlloc, 1) { return HeapAllocProcess(Arg(c, 0), false); }
+diff --git a/platforms/win32/src/win32/dbghelp.cpp b/platforms/win32/src/win32/dbghelp.cpp
+index db68d28..4803ecd 100644
+--- a/platforms/win32/src/win32/dbghelp.cpp
++++ b/platforms/win32/src/win32/dbghelp.cpp
+@@ -129,7 +129,7 @@ HLE("dbghelp.dll", StackWalk, 9) { return 0; }  // no frames: report ends
+ HLE("dbghelp.dll", SymGetSymFromAddr, 4) { return 0; }
+ HLE("dbghelp.dll", SymGetLineFromAddr, 4) { return 0; }
+ HLE("dbghelp.dll", SymGetModuleInfo, 3) { return 0; }
+-HLE("dbghelp.dll", MiniDumpWriteDump, 7) {
++HLE64("dbghelp.dll", MiniDumpWriteDump, 7) {
+   WarnF("MiniDumpWriteDump: not supported\n");
+   return 0;
+ }
+diff --git a/platforms/win32/src/win32/gdi32.cpp b/platforms/win32/src/win32/gdi32.cpp
+index 1a1132e..92f91e0 100644
+--- a/platforms/win32/src/win32/gdi32.cpp
++++ b/platforms/win32/src/win32/gdi32.cpp
+@@ -17,7 +17,9 @@ std::atomic<uint32_t> g_next_gdi{0x00E00010};
+ uint32_t NewGdi() { return g_next_gdi += 0x10; }
+ 
+ // Stock objects get fixed handles so repeated GetStockObject calls agree.
+-HLE("gdi32.dll", GetStockObject, 1) { return 0x00E00000u | (Arg(c, 0) & 0xFF); }
++HLE64("gdi32.dll", GetStockObject, 1) {
++  return HandleRet(0x00E00000u | (uint32_t(Arg(c, 0)) & 0xFF));
++}
+ HLE("gdi32.dll", CreateFontA, 14) { return NewGdi(); }
+ HLE("gdi32.dll", CreateFontIndirectA, 1) { return NewGdi(); }
+ HLE("gdi32.dll", CreateHatchBrush, 2) { return NewGdi(); }
+diff --git a/platforms/win32/src/win32/user32_input.cpp b/platforms/win32/src/win32/user32_input.cpp
+index 4aa597a..d65334e 100644
+--- a/platforms/win32/src/win32/user32_input.cpp
++++ b/platforms/win32/src/win32/user32_input.cpp
+@@ -161,7 +161,7 @@ namespace {
+ 
+ using namespace win32;
+ 
+-HLE("user32.dll", MapVirtualKeyA, 2) {
++HLE64("user32.dll", MapVirtualKeyA, 2) {
+   uint32_t code = Arg(c, 0), type = Arg(c, 1);
+   switch (type) {
+     case 0: {  // MAPVK_VK_TO_VSC
+@@ -201,8 +201,9 @@ HLE("user32.dll", VkKeyScanA, 1) {
+   return 0xFFFF;
+ }
+ 
+-HLE("user32.dll", GetKeyNameTextA, 3) {
+-  uint32_t lparam = Arg(c, 0), buf = Arg(c, 1), size = Arg(c, 2);
++HLE64("user32.dll", GetKeyNameTextA, 3) {
++  uint32_t lparam = Arg(c, 0), size = Arg(c, 2);
++  gaddr buf = Arg(c, 1);
+   const KeyDef* k = BySc(uint8_t(lparam >> 16), (lparam >> 24) & 1);
+   if (!k || !size) return 0;
+   std::string n = std::string(k->name).substr(0, size - 1);
+@@ -229,7 +230,7 @@ HLE("user32.dll", GetAsyncKeyState, 1) {
+ 
+ // ---- system metrics and parameters -------------------------------------------
+ 
+-HLE("user32.dll", GetSystemMetrics, 1) {
++HLE64("user32.dll", GetSystemMetrics, 1) {
+   switch (Arg(c, 0)) {
+     case 0: return uint32_t(g_display_w);   // SM_CXSCREEN
+     case 1: return uint32_t(g_display_h);   // SM_CYSCREEN
+@@ -327,7 +328,9 @@ HLE("user32.dll", RegisterWindowMessageA, 1) {
+ }
+ 
+ // Cursors and icons: opaque handles; the visible cursor is SDL's.
+-HLE("user32.dll", LoadCursorA, 2) { return 0x00010000u | (Arg(c, 1) & 0xFFFF); }
++HLE64("user32.dll", LoadCursorA, 2) {
++  return HandleRet(0x00010000u | (uint32_t(Arg(c, 1)) & 0xFFFF));
++}
+ HLE("user32.dll", LoadIconA, 2) { return 0x00020000u | (Arg(c, 1) & 0xFFFF); }
+ 
+ // Images are opaque handles too: nothing is drawn through GDI. A file
+@@ -423,7 +426,7 @@ uint32_t ShowMessageBox(uint32_t owner, const std::string& text,
+   return chosen < 0 ? buttons[def].id : uint32_t(chosen);
+ }
+ 
+-HLE("user32.dll", MessageBoxA, 4) {
++HLE64("user32.dll", MessageBoxA, 4) {
+   return ShowMessageBox(Arg(c, 0), GStr(Arg(c, 1)), GStr(Arg(c, 2)), Arg(c, 3));
+ }
+ 
+diff --git a/platforms/win32/src/win32/user32_window.cpp b/platforms/win32/src/win32/user32_window.cpp
+index d72bda4..a579994 100644
+--- a/platforms/win32/src/win32/user32_window.cpp
++++ b/platforms/win32/src/win32/user32_window.cpp
+@@ -11,6 +11,7 @@
+ #include <atomic>
+ #include <bit>
+ #include <cmath>
++#include <cstddef>
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+@@ -67,17 +68,88 @@ constexpr int32_t GWL_WNDPROC = -4, GWL_HINSTANCE = -6, GWL_HWNDPARENT = -8,
+                   GWL_STYLE = -16, GWL_EXSTYLE = -20, GWL_USERDATA = -21,
+                   GWL_ID = -12;
+ 
++struct Win64WndClassExA {
++  uint32_t cbSize;
++  uint32_t style;
++  uint64_t lpfnWndProc;
++  int32_t cbClsExtra;
++  int32_t cbWndExtra;
++  uint64_t hInstance;
++  uint64_t hIcon;
++  uint64_t hCursor;
++  uint64_t hbrBackground;
++  uint64_t lpszMenuName;
++  uint64_t lpszClassName;
++  uint64_t hIconSm;
++};
++static_assert(sizeof(Win64WndClassExA) == 80);
++static_assert(offsetof(Win64WndClassExA, style) == 4);
++static_assert(offsetof(Win64WndClassExA, lpfnWndProc) == 8);
++static_assert(offsetof(Win64WndClassExA, cbWndExtra) == 20);
++static_assert(offsetof(Win64WndClassExA, lpszClassName) == 64);
++
++struct Win64CreateStructA {
++  uint64_t lpCreateParams;
++  uint64_t hInstance;
++  uint64_t hMenu;
++  uint64_t hwndParent;
++  int32_t cy;
++  int32_t cx;
++  int32_t y;
++  int32_t x;
++  int32_t style;
++  uint32_t _pad0;
++  uint64_t lpszName;
++  uint64_t lpszClass;
++  uint32_t dwExStyle;
++  uint32_t _pad1;
++};
++static_assert(sizeof(Win64CreateStructA) == 80);
++static_assert(offsetof(Win64CreateStructA, lpCreateParams) == 0);
++static_assert(offsetof(Win64CreateStructA, hInstance) == 8);
++static_assert(offsetof(Win64CreateStructA, hMenu) == 16);
++static_assert(offsetof(Win64CreateStructA, hwndParent) == 24);
++static_assert(offsetof(Win64CreateStructA, cy) == 32);
++static_assert(offsetof(Win64CreateStructA, cx) == 36);
++static_assert(offsetof(Win64CreateStructA, y) == 40);
++static_assert(offsetof(Win64CreateStructA, x) == 44);
++static_assert(offsetof(Win64CreateStructA, style) == 48);
++static_assert(offsetof(Win64CreateStructA, lpszName) == 56);
++static_assert(offsetof(Win64CreateStructA, lpszClass) == 64);
++static_assert(offsetof(Win64CreateStructA, dwExStyle) == 72);
++
++struct Win64Msg {
++  uint64_t hwnd;
++  uint32_t message;
++  uint32_t _pad0;
++  uint64_t wParam;
++  uint64_t lParam;
++  uint32_t time;
++  int32_t ptx;
++  int32_t pty;
++  uint32_t _pad1;
++};
++static_assert(sizeof(Win64Msg) == 48);
++static_assert(offsetof(Win64Msg, hwnd) == 0);
++static_assert(offsetof(Win64Msg, message) == 8);
++static_assert(offsetof(Win64Msg, wParam) == 16);
++static_assert(offsetof(Win64Msg, lParam) == 24);
++static_assert(offsetof(Win64Msg, time) == 32);
++static_assert(offsetof(Win64Msg, ptx) == 36);
++static_assert(offsetof(Win64Msg, pty) == 40);
++
+ struct WndClass {
+   std::string name;  // lower case
+-  uint32_t style = 0, wndproc = 0, wnd_extra = 0;
++  uint32_t style = 0, wnd_extra = 0;
++  uint64_t wndproc = 0;
+   uint16_t atom = 0;
+ };
+ 
+ struct Window {
+   uint32_t hwnd = 0;
+   std::string cls;
+-  uint32_t wndproc = 0, style = 0, exstyle = 0, parent = 0, id = 0;
+-  uint32_t hinst = 0, userdata = 0, class_style = 0;
++  uint32_t style = 0, exstyle = 0, parent = 0, id = 0, class_style = 0;
++  uint64_t wndproc = 0, hinst = 0, userdata = 0;
+   int x = 0, y = 0, w = 0, h = 0;  // window rect (screen)
+   std::string title;
+   std::vector<uint8_t> extra;      // cbWndExtra bytes (GetWindowLong >= 0)
+@@ -96,7 +168,9 @@ struct Window {
+ };
+ 
+ struct Msg {
+-  uint32_t hwnd, msg, wparam, lparam, time;
++  uint32_t hwnd, msg;
++  uint64_t wparam, lparam;
++  uint32_t time;
+   int32_t ptx, pty;
+ };
+ 
+@@ -109,7 +183,8 @@ struct Queue {
+ // SetTimer: WM_TIMER is not queued but synthesised when the owning
+ // thread's queue has nothing else for the caller, as on Windows.
+ struct Timer {
+-  uint32_t hwnd, id, elapse, proc, tid;
++  uint32_t hwnd, id, elapse, tid;
++  uint64_t proc;
+   int64_t due;  // TickCount() of the next WM_TIMER
+ };
+ 
+@@ -180,7 +255,7 @@ void PostTo(uint32_t tid, const Msg& m) {
+   g_queue_cv.notify_all();
+ }
+ 
+-void Post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
++void Post(uint32_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+   uint32_t tid;
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+@@ -191,8 +266,8 @@ void Post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+ }
+ 
+ // Synchronous delivery to the guest WndProc (SendMessage semantics).
+-uint32_t Send(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+-  uint32_t proc;
++uint64_t Send(uint32_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
++  uint64_t proc;
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     Window* w = Win(hwnd);
+@@ -607,11 +682,23 @@ void HandleSdlEvent(const SDL_Event& e) {
+ }
+ 
+ // Writes a guest MSG.
+-void PutMsg(uint32_t va, const Msg& m) {
++void PutMsg(gaddr va, const Msg& m) {
++  if (g_proc->x64) {
++    Win64Msg wm{};
++    wm.hwnd = m.hwnd;
++    wm.message = m.msg;
++    wm.wParam = m.wparam;
++    wm.lParam = m.lparam;
++    wm.time = m.time;
++    wm.ptx = m.ptx;
++    wm.pty = m.pty;
++    std::memcpy(GPtr(va), &wm, sizeof wm);
++    return;
++  }
+   Wr32(va + 0, m.hwnd);
+   Wr32(va + 4, m.msg);
+-  Wr32(va + 8, m.wparam);
+-  Wr32(va + 12, m.lparam);
++  Wr32(va + 8, uint32_t(m.wparam));
++  Wr32(va + 12, uint32_t(m.lparam));
+   Wr32(va + 16, m.time);
+   Wr32(va + 20, uint32_t(m.ptx));
+   Wr32(va + 24, uint32_t(m.pty));
+@@ -1147,7 +1234,7 @@ using namespace win32;
+ // ---- classes ---------------------------------------------------------------
+ 
+ // g_classes key of a class name argument: an atom (MAKEINTATOM) or a name.
+-std::string ClassKey(uint32_t name) {
++std::string ClassKey(gaddr name) {
+   return name < 0x10000 ? "#" + std::to_string(name) : Lower(GStr(name));
+ }
+ 
+@@ -1186,8 +1273,27 @@ uint32_t RegisterWndClass(uint32_t wc) {
+ 
+ HLE("user32.dll", RegisterClassA, 1) { return RegisterWndClass(Arg(c, 0)); }
+ 
+-HLE("user32.dll", RegisterClassExA, 1) {
+-  uint32_t wc = Arg(c, 0);
++HLE64("user32.dll", RegisterClassExA, 1) {
++  gaddr wc = Arg(c, 0);
++  if (g_proc->x64) {
++    if (Rd32(wc) != sizeof(Win64WndClassExA)) {
++      SetLastError(87);  // ERROR_INVALID_PARAMETER
++      return 0;
++    }
++    WndClass k;
++    k.style = Rd32(wc + offsetof(Win64WndClassExA, style));
++    k.wndproc = Rd64(wc + offsetof(Win64WndClassExA, lpfnWndProc));
++    k.wnd_extra = Rd32(wc + offsetof(Win64WndClassExA, cbWndExtra));
++    k.name = ClassKey(Rd64(wc + offsetof(Win64WndClassExA, lpszClassName)));
++    std::lock_guard<std::recursive_mutex> l(g_mu);
++    if (g_classes.count(k.name)) {
++      SetLastError(kErrorClassAlreadyExists);
++      return 0;
++    }
++    k.atom = g_next_atom++;
++    g_classes[k.name] = k;
++    return k.atom;
++  }
+   if (Rd32(wc) != 48) {  // cbSize: sizeof(WNDCLASSEXA)
+     SetLastError(87);    // ERROR_INVALID_PARAMETER
+     return 0;
+@@ -1195,7 +1301,7 @@ HLE("user32.dll", RegisterClassExA, 1) {
+   return RegisterWndClass(wc + 4);
+ }
+ 
+-HLE("user32.dll", UnregisterClassA, 2) {
++HLE64("user32.dll", UnregisterClassA, 2) {
+   std::string n = ClassKey(Arg(c, 0));
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   return g_classes.erase(n) ? 1 : 0;
+@@ -1208,10 +1314,10 @@ HLE("user32.dll", SetClassLongA, 3) {
+ 
+ // ---- windows ---------------------------------------------------------------
+ 
+-HLE("user32.dll", CreateWindowExA, 12) {
+-  uint32_t exstyle = Arg(c, 0), cls_va = Arg(c, 1), title_va = Arg(c, 2),
+-           style = Arg(c, 3), parent = Arg(c, 8), menu = Arg(c, 9),
+-           hinst = Arg(c, 10), param = Arg(c, 11);
++HLE64("user32.dll", CreateWindowExA, 12) {
++  uint32_t exstyle = Arg(c, 0), style = Arg(c, 3), parent = Arg(c, 8);
++  gaddr cls_va = Arg(c, 1), title_va = Arg(c, 2), menu = Arg(c, 9),
++        hinst = Arg(c, 10), param = Arg(c, 11);
+   int32_t x = int32_t(Arg(c, 4)), y = int32_t(Arg(c, 5)), w = int32_t(Arg(c, 6)),
+           h = int32_t(Arg(c, 7));
+   std::string cls = ClassKey(cls_va);
+@@ -1241,7 +1347,7 @@ HLE("user32.dll", CreateWindowExA, 12) {
+   win.style = style;
+   win.exstyle = exstyle;
+   win.parent = parent;
+-  win.id = (style & WS_CHILD) ? menu : 0;
++  win.id = (style & WS_CHILD) ? uint32_t(menu) : 0;
+   win.hinst = hinst;
+   win.x = x;
+   win.y = y;
+@@ -1267,19 +1373,38 @@ HLE("user32.dll", CreateWindowExA, 12) {
+             cls.c_str(), GStr(title_va).c_str(), style, x, y, w, h, hwnd);
+ 
+   // CREATESTRUCTA in a process-heap block.
+-  uint32_t cs = HeapAllocProcess(48, true);
+-  Wr32(cs + 0, param);
+-  Wr32(cs + 4, hinst);
+-  Wr32(cs + 8, menu);
+-  Wr32(cs + 12, parent);
+-  Wr32(cs + 16, uint32_t(h));
+-  Wr32(cs + 20, uint32_t(w));
+-  Wr32(cs + 24, uint32_t(y));
+-  Wr32(cs + 28, uint32_t(x));
+-  Wr32(cs + 32, style);
+-  Wr32(cs + 36, title_va);
+-  Wr32(cs + 40, cls_va);
+-  Wr32(cs + 44, exstyle);
++  gaddr cs = 0;
++  if (g_proc->x64) {
++    cs = HeapAllocProcess(sizeof(Win64CreateStructA), true);
++    Win64CreateStructA csa{};
++    csa.lpCreateParams = param;
++    csa.hInstance = hinst;
++    csa.hMenu = menu;
++    csa.hwndParent = parent;
++    csa.cy = h;
++    csa.cx = w;
++    csa.y = y;
++    csa.x = x;
++    csa.style = int32_t(style);
++    csa.lpszName = title_va;
++    csa.lpszClass = cls_va;
++    csa.dwExStyle = exstyle;
++    std::memcpy(GPtr(cs), &csa, sizeof csa);
++  } else {
++    cs = HeapAllocProcess(48, true);
++    Wr32(cs + 0, uint32_t(param));
++    Wr32(cs + 4, uint32_t(hinst));
++    Wr32(cs + 8, uint32_t(menu));
++    Wr32(cs + 12, parent);
++    Wr32(cs + 16, uint32_t(h));
++    Wr32(cs + 20, uint32_t(w));
++    Wr32(cs + 24, uint32_t(y));
++    Wr32(cs + 28, uint32_t(x));
++    Wr32(cs + 32, style);
++    Wr32(cs + 36, uint32_t(title_va));
++    Wr32(cs + 40, uint32_t(cls_va));
++    Wr32(cs + 44, exstyle);
++  }
+   bool ok = Send(hwnd, WM_NCCREATE, 0, cs) != 0;
+   if (ok) ok = int32_t(Send(hwnd, WM_CREATE, 0, cs)) != -1;
+   HeapFreeProcess(cs);
+@@ -1301,10 +1426,10 @@ HLE("user32.dll", CreateWindowExA, 12) {
+     }
+     UpdateFullscreen(hwnd);
+   }
+-  return hwnd;
++  return HandleRet(hwnd);
+ }
+ 
+-HLE("user32.dll", DestroyWindow, 1) {
++HLE64("user32.dll", DestroyWindow, 1) {
+   uint32_t hwnd = Arg(c, 0);
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+@@ -1334,7 +1459,7 @@ HLE("user32.dll", IsWindow, 1) {
+   return Win(Arg(c, 0)) ? 1 : 0;
+ }
+ 
+-HLE("user32.dll", ShowWindow, 2) {
++HLE64("user32.dll", ShowWindow, 2) {
+   uint32_t hwnd = Arg(c, 0), cmd = Arg(c, 1);
+   bool was, show = cmd != 0;  // SW_HIDE = 0
+   // SW_SHOWMINIMIZED, SW_MINIMIZE, SW_SHOWMINNOACTIVE
+@@ -1398,7 +1523,7 @@ HLE("user32.dll", CloseWindow, 1) {
+   return 1;
+ }
+ 
+-HLE("user32.dll", UpdateWindow, 1) { return 1; }
++HLE64("user32.dll", UpdateWindow, 1) { return 1; }
+ HLE("user32.dll", InvalidateRect, 3) { return 1; }
+ 
+ HLE("user32.dll", IsWindowVisible, 1) {
+@@ -1467,7 +1592,7 @@ void ApplyRect(uint32_t hwnd, int x, int y, int w, int h, bool move, bool size)
+   if (moved) Send(hwnd, WM_MOVE, 0, MkLparam(x, y));
+ }
+ 
+-HLE("user32.dll", SetWindowPos, 7) {
++HLE64("user32.dll", SetWindowPos, 7) {
+   uint32_t hwnd = Arg(c, 0), flags = Arg(c, 6);
+   bool nomove = flags & 0x2, nosize = flags & 0x1;
+   ApplyRect(hwnd, int32_t(Arg(c, 2)), int32_t(Arg(c, 3)), int32_t(Arg(c, 4)),
+@@ -1489,8 +1614,8 @@ HLE("user32.dll", MoveWindow, 6) {
+   return 1;
+ }
+ 
+-HLE("user32.dll", AdjustWindowRect, 3) {
+-  uint32_t rc = Arg(c, 0);
++HLE64("user32.dll", AdjustWindowRect, 3) {
++  gaddr rc = Arg(c, 0);
+   int border, caption;
+   FrameSize(Arg(c, 1), &border, &caption);
+   Wr32(rc + 0, Rd32(rc + 0) - border);
+@@ -1500,10 +1625,10 @@ HLE("user32.dll", AdjustWindowRect, 3) {
+   return 1;
+ }
+ 
+-HLE("user32.dll", GetClientRect, 2) {
++HLE64("user32.dll", GetClientRect, 2) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   Window* w = Win(Arg(c, 0));
+-  uint32_t rc = Arg(c, 1);
++  gaddr rc = Arg(c, 1);
+   if (!w) return 0;
+   int cw, ch;
+   ClientSize(*w, &cw, &ch);
+@@ -1647,7 +1772,7 @@ HLE("user32.dll", GetWindowLongA, 2) {
+   return 0;
+ }
+ 
+-HLE("user32.dll", SetWindowLongA, 3) {
++HLE64("user32.dll", SetWindowLongA, 3) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   Window* w = Win(Arg(c, 0));
+   int32_t idx = int32_t(Arg(c, 1));
+@@ -1674,11 +1799,11 @@ HLE("user32.dll", GetFocus, 0) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   return g_focus;
+ }
+-HLE("user32.dll", SetFocus, 1) {
++HLE64("user32.dll", SetFocus, 1) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   uint32_t old = g_focus;
+   g_focus = Arg(c, 0);
+-  return old;
++  return HandleRet(old);
+ }
+ HLE("user32.dll", GetActiveWindow, 0) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+@@ -1694,7 +1819,7 @@ HLE("user32.dll", GetForegroundWindow, 0) {
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   return g_active;
+ }
+-HLE("user32.dll", SetForegroundWindow, 1) {
++HLE64("user32.dll", SetForegroundWindow, 1) {
+   if (SDL_Window* s = SdlWindowFor(Arg(c, 0))) SDL_RaiseWindow(s);
+   std::lock_guard<std::recursive_mutex> l(g_mu);
+   g_active = g_focus = Arg(c, 0);
+@@ -1707,8 +1832,9 @@ HLE("user32.dll", BringWindowToTop, 1) {
+ 
+ // ---- messages ----------------------------------------------------------------------
+ 
+-HLE("user32.dll", PeekMessageA, 5) {
+-  uint32_t msg_va = Arg(c, 0), hwnd = Arg(c, 1), lo = Arg(c, 2), hi = Arg(c, 3),
++HLE64("user32.dll", PeekMessageA, 5) {
++  gaddr msg_va = Arg(c, 0);
++  uint32_t hwnd = Arg(c, 1), lo = Arg(c, 2), hi = Arg(c, 3),
+            flags = Arg(c, 4);
+   PumpHostEvents();
+   Msg m;
+@@ -1750,7 +1876,7 @@ HLE("user32.dll", PostMessageA, 4) {
+   return 1;
+ }
+ 
+-HLE("user32.dll", PostQuitMessage, 1) {
++HLE64("user32.dll", PostQuitMessage, 1) {
+   {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     Queue& q = g_queues[CurrentThread()->tid];
+@@ -1765,8 +1891,19 @@ HLE("user32.dll", SendMessageA, 4) {
+   return Send(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3));
+ }
+ 
+-HLE("user32.dll", DispatchMessageA, 1) {
+-  uint32_t m = Arg(c, 0);
++HLE64("user32.dll", DispatchMessageA, 1) {
++  gaddr m = Arg(c, 0);
++  if (g_proc->x64) {
++    uint32_t hwnd = uint32_t(Rd64(m + offsetof(Win64Msg, hwnd)));
++    uint32_t msg = Rd32(m + offsetof(Win64Msg, message));
++    uint64_t wp = Rd64(m + offsetof(Win64Msg, wParam));
++    uint64_t lp = Rd64(m + offsetof(Win64Msg, lParam));
++    uint32_t time = Rd32(m + offsetof(Win64Msg, time));
++    if (msg == WM_TIMER && lp)
++      return CallGuest(c, lp, {hwnd, msg, wp, time});
++    if (!hwnd) return 0;
++    return Send(hwnd, msg, wp, lp);
++  }
+   uint32_t hwnd = Rd32(m), msg = Rd32(m + 4);
+   // WM_TIMER from a timer with a TIMERPROC goes to the procedure.
+   if (msg == WM_TIMER && Rd32(m + 12))
+@@ -1843,10 +1980,14 @@ HLE("user32.dll", KillTimer, 2) {
+   return 1;
+ }
+ 
+-HLE("user32.dll", TranslateMessage, 1) {
++HLE64("user32.dll", TranslateMessage, 1) {
+   // Generate WM_CHAR from WM_KEYDOWN using the US layout and shift/caps.
+-  uint32_t m = Arg(c, 0);
+-  uint32_t msg = Rd32(m + 4), vk = Rd32(m + 8);
++  gaddr m = Arg(c, 0);
++  const bool x64 = g_proc->x64;
++  uint32_t hwnd = x64 ? uint32_t(Rd64(m + offsetof(Win64Msg, hwnd))) : Rd32(m);
++  uint32_t msg = x64 ? Rd32(m + offsetof(Win64Msg, message)) : Rd32(m + 4);
++  uint64_t vk = x64 ? Rd64(m + offsetof(Win64Msg, wParam)) : Rd32(m + 8);
++  uint64_t lp = x64 ? Rd64(m + offsetof(Win64Msg, lParam)) : Rd32(m + 12);
+   if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return 0;
+   bool shift = g_key_down[0x10], caps = g_key_toggled[0x14];
+   bool ctrl = g_key_down[0x11];
+@@ -1871,7 +2012,7 @@ HLE("user32.dll", TranslateMessage, 1) {
+       if (e.vk == vk) ch = uint8_t(shift ? e.s : e.n);
+   }
+   if (!ch) return 0;
+-  Post(Rd32(m), msg == WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, ch, Rd32(m + 12));
++  Post(hwnd, msg == WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR, ch, lp);
+   return 1;
+ }
+ 
+@@ -1882,12 +2023,13 @@ HLE("user32.dll", CallWindowProcA, 5) {
+   return CallGuest(c, Arg(c, 0), {Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4)});
+ }
+ 
+-HLE("user32.dll", DefWindowProcA, 4) {
+-  uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1), wp = Arg(c, 2);
++HLE64("user32.dll", DefWindowProcA, 4) {
++  uint32_t hwnd = Arg(c, 0), msg = Arg(c, 1);
++  uint64_t wp = Arg(c, 2);
+   switch (msg) {
+     case WM_NCCREATE: return 1;
+     case WM_CLOSE: {
+-      uint32_t destroy = ProcAddress(ModuleHandle("user32.dll"), "DestroyWindow");
++      gaddr destroy = ProcAddress(ModuleHandle("user32.dll"), "DestroyWindow");
+       CallGuest(c, destroy, {hwnd});
+       return 0;
+     }
+@@ -2131,7 +2273,7 @@ HLE64("user32.dll", CallNextHookEx, 4) { return 0; }
+ 
+ // ---- cursor ------------------------------------------------------------------------
+ 
+-HLE("user32.dll", ShowCursor, 1) {
++HLE64("user32.dll", ShowCursor, 1) {
+   g_cursor_count += Arg(c, 0) ? 1 : -1;
+   if (g_sdl_up && !Background()) {
+     if (g_cursor_count >= 0)
+@@ -2241,7 +2383,7 @@ std::vector<Mode> Modes() {
+   return m;
+ }
+ 
+-void PutDevMode(uint32_t dm, const Mode& m) {
++void PutDevMode(gaddr dm, const Mode& m) {
+   std::memset(GPtr(dm), 0, 156);
+   PutStr(dm, win32::Upper(Game().id) + " Display");
+   Wr16(dm + 32, 0x0401);  // dmSpecVersion
+@@ -2253,9 +2395,10 @@ void PutDevMode(uint32_t dm, const Mode& m) {
+   Wr32(dm + 120, 60);
+ }
+ 
+-HLE("user32.dll", EnumDisplaySettingsA, 3) {
++HLE64("user32.dll", EnumDisplaySettingsA, 3) {
+   EnsureSdlVideo();
+-  uint32_t idx = Arg(c, 1), dm = Arg(c, 2);
++  uint32_t idx = Arg(c, 1);
++  gaddr dm = Arg(c, 2);
+   if (idx == 0xFFFFFFFF || idx == 0xFFFFFFFE) {  // ENUM_CURRENT/REGISTRY_SETTINGS
+     PutDevMode(dm, {g_display_w, g_display_h, 32});
+     return 1;
+@@ -2313,11 +2456,11 @@ HLE("user32.dll", DrawFrameControl, 4) { return 1; }
+ 
+ // ---- clipboard (not wired to the host yet) --------------------------------------------
+ 
+-HLE("user32.dll", OpenClipboard, 1) { return 0; }
+-HLE("user32.dll", CloseClipboard, 0) { return 1; }
++HLE64("user32.dll", OpenClipboard, 1) { return 0; }
++HLE64("user32.dll", CloseClipboard, 0) { return 1; }
+ HLE("user32.dll", EmptyClipboard, 0) { return 0; }
+-HLE("user32.dll", GetClipboardData, 1) { return 0; }
+-HLE("user32.dll", SetClipboardData, 2) { return 0; }
++HLE64("user32.dll", GetClipboardData, 1) { return 0; }
++HLE64("user32.dll", SetClipboardData, 2) { return 0; }
+ 
+ }  // namespace
+ }  // namespace hle

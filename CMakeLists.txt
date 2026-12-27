@@ -17,6 +17,7 @@ if(TARGET spel2_lifted)
     src/hle/memory_39bit.cpp
     src/hle/win32_fs.cpp
     src/hle/win32_gaps.cpp
+    src/hle/user32_gaps.cpp
     src/hle/ucrt_gaps.cpp
     src/hle/vcruntime_gaps.cpp
     src/hle/msvcp140_gaps.cpp
