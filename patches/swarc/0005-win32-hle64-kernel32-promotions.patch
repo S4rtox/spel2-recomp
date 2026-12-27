@@ -1,0 +1,106 @@
+--- a/platforms/win32/src/win32/kernel32.cpp	2026-12-27 14:08:26.192861432 -0600
++++ b/platforms/win32/src/win32/kernel32.cpp	2026-12-27 14:09:44.085241774 -0600
+@@ -542,8 +542,8 @@
+   return uint32_t(int32_t(q));
+ }
+ 
+-HLE("kernel32.dll", GetComputerNameA, 2) {
+-  uint32_t buf = Arg(c, 0), psize = Arg(c, 1);
++HLE64("kernel32.dll", GetComputerNameA, 2) {
++  gaddr buf = Arg(c, 0), psize = Arg(c, 1);
+   std::string n = win32::Upper(Game().id) + "HOST";
+   if (Rd32(psize) < n.size() + 1) {
+     Wr32(psize, uint32_t(n.size() + 1));
+@@ -600,17 +600,17 @@
+   return h ? h->Size(Arg(c, 2)) : 0xFFFFFFFF;
+ }
+ 
+-HLE("kernel32.dll", GlobalAlloc, 2) {
++HLE64("kernel32.dll", GlobalAlloc, 2) {
+   // GMEM_MOVEABLE handles are returned as plain pointers; GlobalLock is
+   // then the identity. Only used for clipboard data here.
+   return HeapAllocProcess(Arg(c, 1), Arg(c, 0) & 0x40);
+ }
+-HLE("kernel32.dll", GlobalLock, 1) { return Arg(c, 0); }
++HLE64("kernel32.dll", GlobalLock, 1) { return Arg(c, 0); }
+ HLE("kernel32.dll", GlobalSize, 1) {
+   uint32_t s = g_process_heap->Size(Arg(c, 0));
+   return s == 0xFFFFFFFF ? 0 : s;
+ }
+-HLE("kernel32.dll", GlobalUnlock, 1) { return 1; }
++HLE64("kernel32.dll", GlobalUnlock, 1) { return 1; }
+ HLE("kernel32.dll", GlobalFree, 1) {
+   g_process_heap->Free(Arg(c, 0));
+   return 0;
+@@ -704,7 +704,7 @@
+   return g_proc->mem.Protect(addr, size, ProtFromWin(prot)) ? 1 : 0;
+ }
+ 
+-HLE("kernel32.dll", VirtualLock, 2) { return 1; }
++HLE64("kernel32.dll", VirtualLock, 2) { return 1; }
+ 
+ // MEMORY_BASIC_INFORMATION: {base, allocation base, allocation protect,
+ // region size, state, protect, type}, 28 bytes with 32-bit pointers and
+@@ -1029,7 +1029,7 @@
+ 
+ // ---- time ----------------------------------------------------------------
+ 
+-HLE("kernel32.dll", GetTickCount, 0) { return TickCount(); }
++HLE64("kernel32.dll", GetTickCount, 0) { return TickCount(); }
+ 
+ HLE64("kernel32.dll", QueryPerformanceFrequency, 1) {
+   Wr64(Arg(c, 0), 10000000);
+@@ -1104,9 +1104,9 @@
+ 
+ // A kernel entry on Windows, so a barrier for guests that poll a flag
+ // with Sleep in the loop.
+-HLE("kernel32.dll", Sleep, 1) {
++HLE64("kernel32.dll", Sleep, 1) {
+   GuestSyncPoint sync;
+-  std::this_thread::sleep_for(std::chrono::milliseconds(Arg(c, 0)));
++  std::this_thread::sleep_for(std::chrono::milliseconds(uint32_t(Arg(c, 0))));
+   return 0;
+ }
+ 
+--- a/platforms/win32/src/win32/kernel32_file.cpp	2026-12-27 02:27:06.156272849 -0600
++++ b/platforms/win32/src/win32/kernel32_file.cpp	2026-12-27 14:09:44.085314572 -0600
+@@ -796,7 +796,7 @@
+   return sizeof s - 1;
+ }
+ 
+-HLE("kernel32.dll", GetVolumeInformationA, 8) {
++HLE64("kernel32.dll", GetVolumeInformationA, 8) {
+   if (Arg(c, 1) && Arg(c, 2)) PutStr(Arg(c, 1), win32::Upper(Game().id));
+   if (Arg(c, 3)) Wr32(Arg(c, 3), kVolumeSerial);
+   if (Arg(c, 4)) Wr32(Arg(c, 4), 255);
+--- a/platforms/win32/src/win32/kernel32_seh.cpp	2026-12-27 02:27:06.156272849 -0600
++++ b/platforms/win32/src/win32/kernel32_seh.cpp	2026-12-27 14:09:44.085380285 -0600
+@@ -159,11 +159,12 @@
+   return retval;
+ }
+ 
+-HLE("kernel32.dll", UnhandledExceptionFilter, 1) {
+-  uint32_t ptrs = Arg(c, 0);
+-  uint32_t rec = Rd32(ptrs);
+-  FatalF("UnhandledExceptionFilter: exception %08X at %08X", Rd32(rec),
+-         Rd32(rec + 0x0C));
++HLE64("kernel32.dll", UnhandledExceptionFilter, 1) {
++  gaddr ptrs = Arg(c, 0);
++  gaddr rec = RdPtr(ptrs);
++  gaddr addr = RdPtr(rec + (g_proc->x64 ? 0x10 : 0x0C));
++  FatalF("UnhandledExceptionFilter: exception %08X at %08llX", Rd32(rec),
++         (unsigned long long)addr);
+ }
+ 
+ // Host pages larger than the guest's 4 KiB (16 KiB on Apple Silicon) are
+--- a/platforms/win32/src/win32/kernel32_sync.cpp	2026-12-27 14:08:26.192894334 -0600
++++ b/platforms/win32/src/win32/kernel32_sync.cpp	2026-12-27 14:09:44.085463913 -0600
+@@ -617,7 +617,7 @@
+ // Thread priorities are not applied: host threads keep the default
+ // scheduling, and every guest thread reports THREAD_PRIORITY_NORMAL.
+ HLE("kernel32.dll", GetThreadPriority, 1) { return 0; }
+-HLE("kernel32.dll", SetThreadPriority, 2) { return 1; }
++HLE64("kernel32.dll", SetThreadPriority, 2) { return 1; }
+ HLE("kernel32.dll", GetPriorityClass, 1) { return 0x20; }  // NORMAL
+ HLE("kernel32.dll", SetPriorityClass, 2) { return 1; }
+ 
