@@ -1,0 +1,16 @@
+diff --git a/tools/lifter_x86/program.cpp b/tools/lifter_x86/program.cpp
+--- a/tools/lifter_x86/program.cpp
++++ b/tools/lifter_x86/program.cpp
+@@ -147,9 +147,11 @@ bool Program::LoadManifest(const std::string& path, std::string* err) {
+       return false;
+     }
+     std::getline(in >> std::ws, name);
+-    const Module& mod = modules.back();
++    Module& mod = modules.back();
+     uint64_t va = Hex(va_s) + (mod.base - mod.preferred_base);
+     if (kind == "entry") {
+       entries.insert(va);
+       if (!name.empty()) names[va] = name;
++    } else if (kind == "text_lo") {
++      if (va > mod.text_lo && va < mod.text_hi) mod.text_lo = va;
+     } else if (kind == "name") {

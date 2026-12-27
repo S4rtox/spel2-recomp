@@ -8,7 +8,9 @@ cd "$REPO_ROOT"
 echo "=== [1/5] Clean-room check ==="
 python3 scripts/check_clean_room.py
 
-echo "=== [2/5] Configure SwARc (Ninja + Clang + ccache) ==="
+echo "=== [2/5] Prepare & configure SwARc (Ninja + Clang + ccache) ==="
+python3 scripts/prepare_swarc.py
+
 # Fetch CORE-MATH at SwARc's exact pinned commit from the GitHub mirror when
 # gitlab.inria.fr serves its busy/PoW HTML page to automated git clones.
 COREMATH_COMMIT="74fcd1094a316164c94481f40f5c9658439bee63"
@@ -24,7 +26,7 @@ fi
 
 LLVM_ROOT="$(llvm-config --prefix)"
 echo "Using LLVM_ROOT=$LLVM_ROOT"
-cmake -S third_party/SwARc -B build/swarc -G Ninja \
+cmake -S build/swarc_src -B build/swarc -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \

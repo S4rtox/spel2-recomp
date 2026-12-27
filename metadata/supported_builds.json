@@ -1,4 +1,23 @@
 {
   "schema_version": 1,
-  "builds": []
+  "builds": [
+    {
+      "name": "Spelunky 2 (Steam Win64)",
+      "sha256": "15a31692700c3c9471d21a0c4cc5ddf74ff2aac965d7c6fff92ff75fe9636e54",
+      "file_size": 585350144,
+      "timestamp": 1668386459,
+      "image_base": "0x140000000",
+      "image_size": "0x22e73000",
+      "entry_rva": "0x22d08784",
+      "text_code_start_rva": "0x227e7ee0",
+      "pdata_min_rva": "0x227e7ee0",
+      "pdata_max_end_rva": "0x22d089d7",
+      "pdata_count": 9797,
+      "pdata_primary": 9797,
+      "pdata_chained": 0,
+      "import_dll_count": 30,
+      "import_count": 365,
+      "export_count": 2
+    }
+  ]
 }

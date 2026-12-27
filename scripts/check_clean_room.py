@@ -19,8 +19,12 @@ import sys
 
 MAX_FILE_BYTES = 256 * 1024
 
-# Explicit allowlist for large clean-room symbol/address-only tables if ever needed.
-SIZE_ALLOWLIST: set[str] = set()
+# Explicit allowlist for large clean-room symbol/address-only tables.
+SIZE_ALLOWLIST: set[str] = {
+    "metadata/symbols/functions.tsv",
+}
+
+TSV_HEX_ROW_RE = re.compile(r"^[0-9A-Fa-f]+\t")
 
 FORBIDDEN_PATH_PREFIXES = (
     "build/",
@@ -137,8 +141,25 @@ def check_file(path_str: str) -> list[str]:
 
             if norm.startswith("metadata/"):
                 fh.seek(0)
-                if b"\x00" in fh.read():
+                raw = fh.read()
+                if b"\x00" in raw:
                     errors.append(f"NUL byte detected in metadata file: {norm}")
+                elif norm in SIZE_ALLOWLIST and norm.startswith("metadata/symbols/") and norm.endswith(".tsv"):
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        errors.append(f"allowlisted TSV is not valid UTF-8: {norm}")
+                    else:
+                        lines = [ln for ln in text.splitlines() if ln.strip()]
+                        if len(lines) < 2:
+                            errors.append(f"allowlisted TSV missing header/rows: {norm}")
+                        else:
+                            for idx, ln in enumerate(lines[1:], start=2):
+                                if not TSV_HEX_ROW_RE.match(ln):
+                                    errors.append(
+                                        f"allowlisted TSV line {idx} does not start with hex address: {norm}"
+                                    )
+                                    break
     except OSError as exc:
         errors.append(f"unreadable file ({exc}): {norm}")
 
