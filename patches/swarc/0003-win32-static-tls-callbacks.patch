@@ -1,0 +1,117 @@
+--- a/src/x86/runtime.h	2026-12-27 02:27:06.171363343 -0600
++++ b/src/x86/runtime.h	2026-12-27 14:07:30.850988589 -0600
+@@ -52,6 +52,9 @@
+   // thread's control block (a TEB, a TCB) and the segment base that finds
+   // it (Ctx::fs_base or gs_base).
+   void (*thread_init)(Thread* t) = nullptr;
++  // Run on the new guest thread itself before its entry routine (e.g.
++  // Win32 static TLS DLL_THREAD_ATTACH callbacks).
++  void (*thread_start)(Thread* t) = nullptr;
+   // A guest thread's start routine returned or exited (GuestThreadExit),
+   // on that thread: whoever waits for it may go on.
+   void (*thread_exit)(Thread* t, uint32_t code) = nullptr;
+--- a/src/x86/process.cpp	2026-12-27 02:27:06.171363343 -0600
++++ b/src/x86/process.cpp	2026-12-27 14:07:30.851050997 -0600
+@@ -299,7 +299,10 @@
+ 
+ static void* GuestThreadMain(void* arg) {
+   std::unique_ptr<ThreadStart> s(static_cast<ThreadStart*>(arg));
+-  RunGuestThread(s->t, [&](Ctx& c) { return CallGuest(c, s->entry, {s->param}); });
++  RunGuestThread(s->t, [&](Ctx& c) {
++    if (g_proc->thread_start) g_proc->thread_start(s->t);
++    return CallGuest(c, s->entry, {s->param});
++  });
+   return nullptr;
+ }
+ 
+--- a/platforms/win32/src/win32/process.cpp	2026-12-27 02:27:06.157272856 -0600
++++ b/platforms/win32/src/win32/process.cpp	2026-12-27 14:07:30.851164961 -0600
+@@ -110,10 +110,39 @@
+ // it had goes back (its guest code has finished): the static TLS blocks
+ // and their array, and the TEB. The core releases the stack itself after
+ // this hook.
++constexpr uint32_t kDllProcessAttach = 1;
++constexpr uint32_t kDllThreadAttach = 2;
++constexpr uint32_t kDllThreadDetach = 3;
++
++void RunTlsCallbacks(Ctx& c, const PeImage& img, uint32_t reason) {
++  if (!img.has_tls || !img.tls.callbacks) return;
++  const uint32_t ptr = g_proc->x64 ? 8 : 4;
++  for (gaddr slot = img.tls.callbacks;; slot += ptr) {
++    const gaddr cb = RdPtr(slot);
++    if (!cb) break;
++    if (!IsLifted(cb))
++      FatalF("TLS callback %08llX (reason %u) is not lifted",
++             (unsigned long long)cb, reason);
++    RECOMP_TRACE("  TLS callback %08llX(base=%08llX, reason=%u)\n",
++                 (unsigned long long)cb, (unsigned long long)img.image_base, reason);
++    CallGuest(c, cb, {img.image_base, reason, 0});
++  }
++}
++
++void StartThreadTls(Thread* t) {
++  const Win32Process& w = *g_win32;
++  RunTlsCallbacks(t->ctx, w.img, kDllThreadAttach);
++  for (const Module& m : w.modules)
++    if (m.refs) RunTlsCallbacks(t->ctx, m.img, kDllThreadAttach);
++}
++
+ void FinishThread(Thread* t, uint32_t code) {
+-  OnGuestThreadFinished(t->tid, code);
+   Process& p = *g_proc;
+   const Win32Process& w = *g_win32;
++  RunTlsCallbacks(t->ctx, w.img, kDllThreadDetach);
++  for (const Module& m : w.modules)
++    if (m.refs) RunTlsCallbacks(t->ctx, m.img, kDllThreadDetach);
++  OnGuestThreadFinished(t->tid, code);
+   const gaddr teb = Teb(t);
+   const uint32_t ptr = p.x64 ? 8 : 4;
+   const gaddr tls_array = RdPtr(teb + (p.x64 ? 0x58 : 0x2C));
+@@ -129,11 +158,6 @@
+   }
+ }
+ 
+-// Static TLS callbacks are not run (no supported module has any).
+-void CheckNoTlsCallbacks(const PeImage& img, const std::string& name) {
+-  if (img.has_tls && img.tls.callbacks && RdPtr(img.tls.callbacks))
+-    FatalF("%s has TLS callbacks: not supported", name.c_str());
+-}
+ 
+ }  // namespace
+ 
+@@ -163,7 +187,6 @@
+     if (!p.x64)
+       FatalF("lifted DLL %s has static TLS (__declspec(thread)): not supported",
+              m.name.c_str());
+-    CheckNoTlsCallbacks(m.img, m.name);
+     if (m.tls_index < 0) {
+       int next = 1;
+       for (const Module& o : g_win32->modules) next = std::max(next, o.tls_index + 1);
+@@ -181,6 +204,7 @@
+   w.game = game;
+   Process& p = StartProcess(game, game_dir, PeImage::IsX64File(exe_path));
+   p.thread_init = InitTeb;
++  p.thread_start = StartThreadTls;
+   p.thread_exit = FinishThread;
+   p.guest_fault = [](Ctx& c, bool write, gaddr addr) {
+     return hle::RaiseAccessViolation(c, write, uint32_t(addr));
+@@ -230,7 +254,6 @@
+ 
+   // The image's TLS index: slot 0 (lifted DLLs have theirs, MapModule).
+   if (w.img.has_tls) {
+-    CheckNoTlsCallbacks(w.img, game.exe_name);
+     Wr32(w.img.tls.index_va, 0);
+   }
+ 
+@@ -250,7 +273,10 @@
+ 
+   Thread* main = CreateGuestThread(w.img.stack_reserve);
+   RegisterMainThread(main);
+-  return int(RunMainThread(main, [&](Ctx& c) { return CallGuest(c, w.img.entry, {}); }));
++  return int(RunMainThread(main, [&](Ctx& c) {
++    RunTlsCallbacks(c, w.img, kDllProcessAttach);
++    return CallGuest(c, w.img.entry, {});
++  }));
+ }
+ 
+ }  // namespace recomp
