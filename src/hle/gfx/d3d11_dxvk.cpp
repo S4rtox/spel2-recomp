@@ -1809,9 +1809,8 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
   uint32_t map_flags = uint32_t(Arg(c, 4));
   gaddr out_va = Arg(c, 5);
   if (!ctx || !res_guest || !out_va) return kEInvalidArg;
-  ComEntry* e = LookupEntry(res_guest);
-  if (!e || !e->native) return kEInvalidArg;
-  auto* res = static_cast<ID3D11Resource*>(e->native);
+  auto* res = Unwrap<ID3D11Resource>(res_guest);
+  if (!res) return kEInvalidArg;
 
   D3D11_MAPPED_SUBRESOURCE m{};
   HRESULT hr = ctx->Map(res, sub, map_type, map_flags, &m);
@@ -1826,7 +1825,9 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
 
   size_t sz = ShadowSizeFor(res, sub, m);
   std::lock_guard<std::recursive_mutex> l(g_mu);
-  MappedShadow& sh = e->shadows[sub];
+  auto it = g_by_guest.find(res_guest);
+  if (it == g_by_guest.end()) return kEInvalidArg;
+  MappedShadow& sh = it->second.shadows[sub];
   if (!sh.guest_buf || sh.size < sz) {
     if (sh.guest_buf) HeapFreeProcess(sh.guest_buf);
     sh.guest_buf = HeapAllocProcess(sz ? sz : 16, false);
