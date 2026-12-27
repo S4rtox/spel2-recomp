@@ -16,6 +16,7 @@ if(TARGET spel2_lifted)
     src/main.cpp
     src/hle/memory_39bit.cpp
     src/hle/win32_fs.cpp
+    src/hle/ucrt_gaps.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
   target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
