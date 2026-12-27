@@ -1,0 +1,47 @@
+diff --git a/src/x86/dispatch.cpp b/src/x86/dispatch.cpp
+--- a/src/x86/dispatch.cpp
++++ b/src/x86/dispatch.cpp
+@@ -47,12 +47,22 @@
+ uint32_t g_lifted_count = 0;
+ 
+ CodeRange RangeOf(uint64_t lo, uint64_t size) {
++  uint64_t min_va = lo + size;
++  for (uint32_t i = 0; i < g_lifted_count; i++) {
++    const LiftedFn& f = g_lifted[i];
++    if (f.va >= lo && f.va - lo < size && f.va < min_va) min_va = f.va;
++  }
+   CodeRange r;
+-  r.lo = lo;
+-  r.size = size;
++  if (min_va < lo + size && min_va > lo) {
++    r.lo = min_va;
++    r.size = (lo + size) - min_va;
++  } else {
++    r.lo = lo;
++    r.size = size;
++  }
+   r.table.assign(r.size, nullptr);
+   for (uint32_t i = 0; i < g_lifted_count; i++) {
+     const LiftedFn& f = g_lifted[i];
+-    if (f.va - r.lo < r.size) r.table[f.va - r.lo] = f.fn;
++    if (f.va >= r.lo && f.va - r.lo < r.size) r.table[f.va - r.lo] = f.fn;
+   }
+   return r;
+ }
+diff --git a/src/x86/hle.cpp b/src/x86/hle.cpp
+--- a/src/x86/hle.cpp
++++ b/src/x86/hle.cpp
+@@ -138,11 +138,10 @@
+     FatalF("call to unknown thunk %08llX (return address %08llX)",
+            (unsigned long long)thunk, ret);
+   if (!s->def)
+-    FatalF("unimplemented import %s!%s called (return address %08llX)",
++    FatalF("[UNIMPL] %s!%s (return address %08llX)",
+            s->dll.c_str(), s->name.c_str(), ret);
+   if (x64 && !s->def->x64)
+-    FatalF("import %s!%s called from x64 code: its handler is not audited for "
+-           "x64 guests (HLE64) (return address %08llX)",
++    FatalF("[UNIMPL] %s!%s (not audited for HLE64, return address %08llX)",
+            s->dll.c_str(), s->name.c_str(), ret);
+   const Def& d = *s->def;
+   // <ID>_TRACE_FILTER=mss32 (substring of "dll!name") narrows the trace.

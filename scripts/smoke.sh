@@ -5,10 +5,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== [1/5] Clean-room check ==="
+BUILD_DIR="${BUILD_DIR:-build/dev}"
+BUILD_JOBS="${BUILD_JOBS:-$(nproc)}"
+SPEL2_EXE="${SPEL2_EXE:-/input/spelunky2/Spel2.exe}"
+
+echo "=== [1/6] Clean-room check ==="
 python3 scripts/check_clean_room.py
 
-echo "=== [2/5] Prepare & configure SwARc (Ninja + Clang + ccache) ==="
+echo "=== [2/6] Prepare & configure spel2_recomp + SwARc (Ninja + Clang + ccache) ==="
 python3 scripts/prepare_swarc.py
 
 # Fetch CORE-MATH at SwARc's exact pinned commit from the GitHub mirror when
@@ -25,8 +29,8 @@ if [[ ! -d "$COREMATH_DIR/.git" ]] || [[ "$(git -C "$COREMATH_DIR" rev-parse HEA
 fi
 
 LLVM_ROOT="$(llvm-config --prefix)"
-echo "Using LLVM_ROOT=$LLVM_ROOT"
-cmake -S build/swarc_src -B build/swarc -G Ninja \
+echo "Using LLVM_ROOT=$LLVM_ROOT (BUILD_DIR=$BUILD_DIR, JOBS=$BUILD_JOBS)"
+cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_C_COMPILER=clang \
   -DCMAKE_CXX_COMPILER=clang++ \
@@ -35,13 +39,11 @@ cmake -S build/swarc_src -B build/swarc -G Ninja \
   -DRECOMP_LLVM_ROOT="$LLVM_ROOT" \
   -DFETCHCONTENT_SOURCE_DIR_COREMATH="$REPO_ROOT/$COREMATH_DIR"
 
-echo "=== [3/5] Build SwARc ==="
-cmake --build build/swarc -j "$(nproc)"
-
-echo "=== [4/5] Verify recomp_lift executable ==="
-RECOMP_LIFT="$(find build/swarc -type f -name recomp_lift -executable | head -n 1)"
+echo "=== [3/6] Build & verify recomp_lift ==="
+cmake --build "$BUILD_DIR" --target recomp_lift -j "$BUILD_JOBS"
+RECOMP_LIFT="$(find "$BUILD_DIR" -type f -name recomp_lift -executable | head -n 1)"
 if [[ -z "$RECOMP_LIFT" ]]; then
-  echo "ERROR: recomp_lift executable not found under build/swarc" >&2
+  echo "ERROR: recomp_lift executable not found under $BUILD_DIR" >&2
   exit 1
 fi
 echo "Found $RECOMP_LIFT"
@@ -53,14 +55,49 @@ if [[ "$LIFT_USAGE" != usage:\ recomp_lift* ]]; then
   exit 1
 fi
 
-echo "=== [5/5] Run SwARc CTest suite (headless Xvfb + dummy audio) ==="
-xvfb-run -a env SDL_AUDIODRIVER=dummy \
-  ctest --test-dir build/swarc --output-on-failure -j "$(nproc)"
+echo "=== [4/6] Lift & build spel2_recomp (when Spel2.exe is mounted) ==="
+if [[ -f "$SPEL2_EXE" ]]; then
+  SPEL2_EXE="$SPEL2_EXE" RECOMP_LIFT="$RECOMP_LIFT" ./scripts/lift.sh
+  # Re-configure if spel2_recomp wasn't yet in the build graph (first run on empty build/generated).
+  if ! cmake --build "$BUILD_DIR" --target help 2>/dev/null | grep -q '^spel2_recomp:'; then
+    cmake -S . -B "$BUILD_DIR" -G Ninja \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_C_COMPILER=clang \
+      -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DRECOMP_LLVM_ROOT="$LLVM_ROOT" \
+      -DFETCHCONTENT_SOURCE_DIR_COREMATH="$REPO_ROOT/$COREMATH_DIR"
+  fi
+  cmake --build "$BUILD_DIR" --target spel2_recomp -j "$BUILD_JOBS"
+  SPEL2_BIN="$BUILD_DIR/spel2_recomp"
+  if [[ ! -x "$SPEL2_BIN" ]]; then
+    echo "ERROR: $SPEL2_BIN not built or not executable" >&2
+    exit 1
+  fi
+  echo "Binary check:"
+  FILE_INFO="$(file "$SPEL2_BIN")"
+  echo "  $FILE_INFO"
+  if [[ "$FILE_INFO" != *"ELF 64-bit"* ]] || [[ "$FILE_INFO" != *"x86-64"* ]]; then
+    echo "ERROR: unexpected binary format for $SPEL2_BIN" >&2
+    exit 1
+  fi
+  LDD_OUT="$(ldd "$SPEL2_BIN")"
+  if echo "$LDD_OUT" | grep -q "not found"; then
+    echo "ERROR: missing shared library dependencies for $SPEL2_BIN:" >&2
+    echo "$LDD_OUT" >&2
+    exit 1
+  fi
+  echo "  ldd: all shared libraries resolved"
+else
+  echo "SKIP: $SPEL2_EXE not mounted (CI / no-game mode)"
+fi
 
-# --- M2+ extension point -----------------------------------------------------
-# In M2/M3+, extend this script to launch the recompiled Spel2 binary under:
-#   timeout 30s xvfb-run -a env SDL_AUDIODRIVER=dummy \
-#     VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
-#     ./build/spel2/spel2_recomp ...
-# and capture [UNIMPL] <dll>!<func> lines or guest RIP/register dumps on crash.
-echo "=== [smoke] M0 PASSED ==="
+echo "=== [5/6] Build all targets ==="
+cmake --build "$BUILD_DIR" -j "$BUILD_JOBS"
+
+echo "=== [6/6] Run SwARc CTest suite (headless Xvfb + dummy audio) ==="
+xvfb-run -a env SDL_AUDIODRIVER=dummy \
+  ctest --test-dir "$BUILD_DIR" --output-on-failure -j "$BUILD_JOBS"
+
+echo "=== [smoke] PASSED ==="
