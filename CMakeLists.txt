@@ -28,6 +28,7 @@ if(TARGET spel2_lifted)
     src/hle/msvcp140_gaps.cpp
     src/hle/steam_stub.cpp
     src/hle/discord_stub.cpp
+    src/hle/fmod_bridge.cpp
     src/hle/gfx/d3d11_dxvk.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
