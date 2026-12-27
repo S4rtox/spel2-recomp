@@ -24,7 +24,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -224,6 +228,7 @@ struct ComEntry {
   IUnknown* native = nullptr;
   ComKind kind = ComKind::Unknown;
   gaddr guest = 0;
+  uint32_t obj_id = 0;
   // For D3dBlob: guest-owned buffer holding DXBC or error text.
   gaddr blob_buf = 0;
   size_t blob_size = 0;
@@ -251,6 +256,290 @@ uint64_t MaxFrames() {
   return n;
 }
 
+// ---- Clean-room D3D11 frame-manifest logger & BMP backbuffer dumper ---------
+
+const char* ManifestPath() {
+  static const char* p = [] {
+    const char* e = std::getenv("SPEL2_D3D11_MANIFEST");
+    return (e && *e) ? e : nullptr;
+  }();
+  return p;
+}
+
+const char* DumpBmpPath() {
+  static const char* p = [] {
+    const char* e = std::getenv("SPEL2_DUMP_FRAME_BMP");
+    return (e && *e) ? e : nullptr;
+  }();
+  return p;
+}
+
+uint64_t ManifestTargetFrame() {
+  static const uint64_t f = []() -> uint64_t {
+    if (const char* e = std::getenv("SPEL2_D3D11_MANIFEST_FRAME"); e && *e) {
+      return std::max<uint64_t>(1, std::strtoull(e, nullptr, 10));
+    }
+    if (const char* e = std::getenv("SPEL2_MAX_FRAMES"); e && *e) {
+      return std::max<uint64_t>(1, std::strtoull(e, nullptr, 10));
+    }
+    return 30ull;
+  }();
+  return f;
+}
+
+inline bool ManifestActive() { return ManifestPath() != nullptr; }
+inline bool RecordingFrame() {
+  return ManifestActive() && (g_frame_count.load(std::memory_order_relaxed) + 1 == ManifestTargetFrame());
+}
+
+uint64_t Fnv1a64(const void* data, size_t len) {
+  const auto* b = static_cast<const uint8_t*>(data);
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= b[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::string JsonEsc(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  for (unsigned char ch : s) {
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+      out.push_back(char(ch));
+    } else if (ch >= 0x20) {
+      out.push_back(char(ch));
+    }
+  }
+  return out;
+}
+
+struct ShaderMeta {
+  std::string entry;
+  std::string target;
+  size_t dxbc_size = 0;
+  uint64_t dxbc_hash = 0;
+};
+
+uint32_t g_next_obj_id = 1;
+std::set<std::string> g_methods_used;
+std::unordered_map<gaddr, ShaderMeta> g_blob_shader_meta;
+std::vector<std::string> g_manifest_shaders;
+std::vector<std::string> g_manifest_layouts;
+std::vector<std::string> g_manifest_blends;
+std::vector<std::string> g_manifest_rasts;
+std::vector<std::string> g_manifest_dss;
+std::vector<std::string> g_manifest_samplers;
+std::vector<std::string> g_manifest_tex2d;
+std::vector<std::string> g_manifest_buffers;
+std::vector<std::string> g_manifest_rtvs;
+std::vector<std::string> g_manifest_srvs;
+std::vector<std::string> g_manifest_dsvs;
+std::vector<std::string> g_frame_events;
+std::string g_manifest_swapchain = "{}";
+bool g_manifest_written = false;
+bool g_bmp_dumped = false;
+
+void RecordMethod(const char* name) {
+  if (!ManifestActive()) return;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  g_methods_used.emplace(name);
+}
+
+void RecordFrameEvent(const std::string& json_obj) {
+  if (!RecordingFrame()) return;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  if (!g_manifest_written) g_frame_events.push_back(json_obj);
+}
+
+uint32_t ObjId(gaddr guest) {
+  if (!guest) return 0;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  auto it = g_by_guest.find(guest);
+  return it != g_by_guest.end() ? it->second.obj_id : 0;
+}
+
+std::string ObjIdArrayJson(gaddr guest_arr, uint32_t count) {
+  std::ostringstream os;
+  os << "[";
+  for (uint32_t i = 0; i < count; ++i) {
+    if (i) os << ",";
+    gaddr p = guest_arr ? Rd64(guest_arr + uint64_t(i) * 8) : 0;
+    os << ObjId(p);
+  }
+  os << "]";
+  return os.str();
+}
+
+void WriteManifest(uint64_t frame_num) {
+  const char* path = ManifestPath();
+  if (!path) return;
+  std::lock_guard<std::recursive_mutex> l(g_mu);
+  if (g_manifest_written) return;
+  g_manifest_written = true;
+
+  std::ofstream out(path, std::ios::binary);
+  if (!out) {
+    WarnF("[d3d11_manifest] failed to open %s for writing\n", path);
+    return;
+  }
+  auto write_arr = [&](const char* key, const std::vector<std::string>& items, bool comma) {
+    out << "  \"" << key << "\": [";
+    if (!items.empty()) {
+      out << "\n";
+      for (size_t i = 0; i < items.size(); ++i) {
+        out << "    " << items[i] << (i + 1 < items.size() ? "," : "") << "\n";
+      }
+      out << "  ";
+    }
+    out << "]" << (comma ? "," : "") << "\n";
+  };
+
+  out << "{\n";
+  out << "  \"frame\": " << frame_num << ",\n";
+  out << "  \"swapchain\": " << g_manifest_swapchain << ",\n";
+  std::vector<std::string> methods;
+  methods.reserve(g_methods_used.size());
+  for (const auto& m : g_methods_used) methods.push_back("\"" + JsonEsc(m) + "\"");
+  write_arr("methods_used", methods, true);
+  write_arr("shaders", g_manifest_shaders, true);
+  write_arr("input_layouts", g_manifest_layouts, true);
+  write_arr("blend_states", g_manifest_blends, true);
+  write_arr("rasterizer_states", g_manifest_rasts, true);
+  write_arr("depth_stencil_states", g_manifest_dss, true);
+  write_arr("sampler_states", g_manifest_samplers, true);
+  write_arr("textures_2d", g_manifest_tex2d, true);
+  write_arr("buffers", g_manifest_buffers, true);
+  write_arr("rtvs", g_manifest_rtvs, true);
+  write_arr("srvs", g_manifest_srvs, true);
+  write_arr("dsvs", g_manifest_dsvs, true);
+  write_arr("frame_events", g_frame_events, false);
+  out << "}\n";
+  out.close();
+
+  std::fprintf(stderr,
+               "[d3d11_manifest] wrote %s (%zu frame events, %zu shaders, %zu methods)\n",
+               path, g_frame_events.size(), g_manifest_shaders.size(), g_methods_used.size());
+}
+
+void DumpBackbufferBmp(IDXGISwapChain* sc, uint64_t frame_num) {
+  const char* path = DumpBmpPath();
+  if (!path || g_bmp_dumped) return;
+  g_bmp_dumped = true;
+
+  ID3D11Texture2D* bb = nullptr;
+  HRESULT hr = sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb));
+  if (FAILED(hr) || !bb) {
+    WarnF("[dxgi] BMP dump: GetBuffer failed (0x%08X)\n", uint32_t(hr));
+    return;
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  bb->GetDesc(&desc);
+
+  ID3D11Device* dev = nullptr;
+  bb->GetDevice(&dev);
+  if (!dev) {
+    bb->Release();
+    return;
+  }
+  D3D11_TEXTURE2D_DESC sdesc = desc;
+  sdesc.Usage = D3D11_USAGE_STAGING;
+  sdesc.BindFlags = 0;
+  sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  sdesc.MiscFlags = 0;
+  sdesc.MipLevels = 1;
+  sdesc.ArraySize = 1;
+  sdesc.SampleDesc = {1, 0};
+
+  ID3D11Texture2D* staging = nullptr;
+  hr = dev->CreateTexture2D(&sdesc, nullptr, &staging);
+  if (FAILED(hr) || !staging) {
+    WarnF("[dxgi] BMP dump: CreateTexture2D(staging) failed (0x%08X)\n", uint32_t(hr));
+    dev->Release();
+    bb->Release();
+    return;
+  }
+
+  ID3D11DeviceContext* ctx = nullptr;
+  dev->GetImmediateContext(&ctx);
+  ctx->CopyResource(staging, bb);
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  hr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped);
+  if (SUCCEEDED(hr) && mapped.pData) {
+    const uint32_t w = desc.Width;
+    const uint32_t h = desc.Height;
+    const bool is_rgba = (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                          desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    const uint32_t pixel_bytes = w * h * 4;
+    const uint32_t file_size = 54 + pixel_bytes;
+
+    uint8_t header[54] = {};
+    header[0] = 'B';
+    header[1] = 'M';
+    std::memcpy(header + 2, &file_size, 4);
+    uint32_t offset = 54;
+    std::memcpy(header + 10, &offset, 4);
+    uint32_t bi_size = 40;
+    std::memcpy(header + 14, &bi_size, 4);
+    int32_t bi_w = int32_t(w);
+    int32_t bi_h = -int32_t(h);  // top-down
+    std::memcpy(header + 18, &bi_w, 4);
+    std::memcpy(header + 22, &bi_h, 4);
+    uint16_t planes = 1, bpp = 32;
+    std::memcpy(header + 26, &planes, 2);
+    std::memcpy(header + 28, &bpp, 2);
+    std::memcpy(header + 34, &pixel_bytes, 4);
+
+    std::vector<uint8_t> bgra(pixel_bytes);
+    uint64_t non_black = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+      uint8_t* dst = bgra.data() + size_t(y) * w * 4;
+      for (uint32_t x = 0; x < w; ++x) {
+        uint8_t r, g, b, a;
+        if (is_rgba) {
+          r = src[x * 4 + 0];
+          g = src[x * 4 + 1];
+          b = src[x * 4 + 2];
+          a = src[x * 4 + 3];
+        } else {
+          b = src[x * 4 + 0];
+          g = src[x * 4 + 1];
+          r = src[x * 4 + 2];
+          a = src[x * 4 + 3];
+        }
+        dst[x * 4 + 0] = b;
+        dst[x * 4 + 1] = g;
+        dst[x * 4 + 2] = r;
+        dst[x * 4 + 3] = 255;
+        if (r || g || b) ++non_black;
+        (void)a;
+      }
+    }
+    std::ofstream out(path, std::ios::binary);
+    if (out) {
+      out.write(reinterpret_cast<const char*>(header), sizeof(header));
+      out.write(reinterpret_cast<const char*>(bgra.data()), pixel_bytes);
+      out.close();
+      double pct = (w && h) ? (100.0 * double(non_black) / double(uint64_t(w) * h)) : 0.0;
+      std::fprintf(stderr,
+                   "[dxgi] dumped frame %llu BMP (%ux%u, fmt=%u, %.2f%% non-black) to %s\n",
+                   (unsigned long long)frame_num, w, h, uint32_t(desc.Format), pct, path);
+    } else {
+      WarnF("[dxgi] BMP dump: failed to open %s\n", path);
+    }
+    ctx->Unmap(staging, 0);
+  } else {
+    WarnF("[dxgi] BMP dump: Map failed (0x%08X)\n", uint32_t(hr));
+  }
+  ctx->Release();
+  staging->Release();
+  dev->Release();
+  bb->Release();
+}
+
 void EnsureWsiEnv() {
   if (!std::getenv("DXVK_WSI_DRIVER")) {
     setenv("DXVK_WSI_DRIVER", "SDL3", 1);
@@ -275,6 +564,7 @@ gaddr WrapCom(IUnknown* native, ComKind kind) {
   e.native = native;
   e.kind = kind;
   e.guest = obj;
+  e.obj_id = g_next_obj_id++;
   g_by_guest.emplace(obj, std::move(e));
   g_by_native[key] = obj;
   return obj;
@@ -535,7 +825,18 @@ HLE64(kDxgiDll, __dxgi_factory_create_swapchain, kCdecl) {
   ReadSwapChainDesc(desc_va, &desc);
   IDXGISwapChain* sc = nullptr;
   HRESULT hr = f->CreateSwapChain(dev, &desc, &sc);
-  if (SUCCEEDED(hr) && sc) Wr64(ppv, WrapCom(sc, ComKind::DxgiSwapChain));
+  if (SUCCEEDED(hr) && sc) {
+    Wr64(ppv, WrapCom(sc, ComKind::DxgiSwapChain));
+    RecordMethod("IDXGIFactory::CreateSwapChain");
+    if (ManifestActive()) {
+      std::ostringstream os;
+      os << "{\"width\":" << desc.BufferDesc.Width << ",\"height\":" << desc.BufferDesc.Height
+         << ",\"format\":" << uint32_t(desc.BufferDesc.Format)
+         << ",\"buffer_count\":" << desc.BufferCount << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_swapchain = os.str();
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -657,8 +958,16 @@ HLE64(kDxgiDll, __dxgi_sc_get_device, kCdecl) {
 HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   if (!sc) return kEInvalidArg;
+  const uint64_t upcoming = g_frame_count.load(std::memory_order_relaxed) + 1;
+  RecordMethod("IDXGISwapChain::Present");
+  if (DumpBmpPath() && upcoming == ManifestTargetFrame()) {
+    DumpBackbufferBmp(sc, upcoming);
+  }
   HRESULT hr = sc->Present(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
   uint64_t n = ++g_frame_count;
+  if (ManifestActive() && n == ManifestTargetFrame()) {
+    WriteManifest(n);
+  }
   if (n == 1 || (MaxFrames() && n <= MaxFrames())) {
     std::fprintf(stderr, "[dxgi] Present frame %llu (hr=0x%08X)\n",
                  (unsigned long long)n, uint32_t(hr));
@@ -894,9 +1203,22 @@ HLE64(kD3d11Dll, __d3d_dev_create_buffer, kCdecl) {
     pinit = &init;
   }
   ID3D11Buffer* buf = nullptr;
-  HRESULT hr = dev->CreateBuffer(reinterpret_cast<const D3D11_BUFFER_DESC*>(GPtr(desc_va)),
-                                 pinit, ppv ? &buf : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && buf) ? WrapCom(buf, ComKind::D3dBuffer) : 0);
+  auto* desc = reinterpret_cast<const D3D11_BUFFER_DESC*>(GPtr(desc_va));
+  HRESULT hr = dev->CreateBuffer(desc, pinit, ppv ? &buf : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && buf) ? WrapCom(buf, ComKind::D3dBuffer) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateBuffer");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"byte_width\":" << desc->ByteWidth
+         << ",\"usage\":" << uint32_t(desc->Usage)
+         << ",\"bind_flags\":" << desc->BindFlags
+         << ",\"cpu_access\":" << desc->CPUAccessFlags << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_buffers.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -943,7 +1265,21 @@ HLE64(kD3d11Dll, __d3d_dev_create_tex2d, kCdecl) {
   }
   ID3D11Texture2D* tex = nullptr;
   HRESULT hr = dev->CreateTexture2D(desc, data_va ? init.data() : nullptr, ppv ? &tex : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture2D) : 0);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture2D) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateTexture2D");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"width\":" << desc->Width
+         << ",\"height\":" << desc->Height << ",\"mips\":" << desc->MipLevels
+         << ",\"array\":" << desc->ArraySize << ",\"format\":" << uint32_t(desc->Format)
+         << ",\"usage\":" << uint32_t(desc->Usage) << ",\"bind_flags\":" << desc->BindFlags
+         << ",\"cpu_access\":" << desc->CPUAccessFlags << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_tex2d.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -974,10 +1310,20 @@ HLE64(kD3d11Dll, __d3d_dev_create_srv, kCdecl) {
   gaddr ppv = Arg(c, 3);
   if (!dev || !res) return kEInvalidArg;
   ID3D11ShaderResourceView* v = nullptr;
-  HRESULT hr = dev->CreateShaderResourceView(
-      res, desc_va ? reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC*>(GPtr(desc_va)) : nullptr,
-      ppv ? &v : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dSrv) : 0);
+  auto* desc = desc_va ? reinterpret_cast<const D3D11_SHADER_RESOURCE_VIEW_DESC*>(GPtr(desc_va)) : nullptr;
+  HRESULT hr = dev->CreateShaderResourceView(res, desc, ppv ? &v : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dSrv) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateShaderResourceView");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"res\":" << ObjId(Arg(c, 1))
+         << ",\"format\":" << uint32_t(desc ? desc->Format : DXGI_FORMAT_UNKNOWN) << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_srvs.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -988,10 +1334,20 @@ HLE64(kD3d11Dll, __d3d_dev_create_rtv, kCdecl) {
   gaddr ppv = Arg(c, 3);
   if (!dev || !res) return kEInvalidArg;
   ID3D11RenderTargetView* v = nullptr;
-  HRESULT hr = dev->CreateRenderTargetView(
-      res, desc_va ? reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC*>(GPtr(desc_va)) : nullptr,
-      ppv ? &v : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dRtv) : 0);
+  auto* desc = desc_va ? reinterpret_cast<const D3D11_RENDER_TARGET_VIEW_DESC*>(GPtr(desc_va)) : nullptr;
+  HRESULT hr = dev->CreateRenderTargetView(res, desc, ppv ? &v : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dRtv) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateRenderTargetView");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"res\":" << ObjId(Arg(c, 1))
+         << ",\"format\":" << uint32_t(desc ? desc->Format : DXGI_FORMAT_UNKNOWN) << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_rtvs.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1002,10 +1358,20 @@ HLE64(kD3d11Dll, __d3d_dev_create_dsv, kCdecl) {
   gaddr ppv = Arg(c, 3);
   if (!dev || !res) return kEInvalidArg;
   ID3D11DepthStencilView* v = nullptr;
-  HRESULT hr = dev->CreateDepthStencilView(
-      res, desc_va ? reinterpret_cast<const D3D11_DEPTH_STENCIL_VIEW_DESC*>(GPtr(desc_va)) : nullptr,
-      ppv ? &v : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dDsv) : 0);
+  auto* desc = desc_va ? reinterpret_cast<const D3D11_DEPTH_STENCIL_VIEW_DESC*>(GPtr(desc_va)) : nullptr;
+  HRESULT hr = dev->CreateDepthStencilView(res, desc, ppv ? &v : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dDsv) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateDepthStencilView");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"res\":" << ObjId(Arg(c, 1))
+         << ",\"format\":" << uint32_t(desc ? desc->Format : DXGI_FORMAT_UNKNOWN) << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_dsvs.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1031,7 +1397,28 @@ HLE64(kD3d11Dll, __d3d_dev_create_input_layout, kCdecl) {
   }
   ID3D11InputLayout* il = nullptr;
   HRESULT hr = dev->CreateInputLayout(elems.data(), num, GPtr(bc_va), bc_len, ppv ? &il : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && il) ? WrapCom(il, ComKind::D3dInputLayout) : 0);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && il) ? WrapCom(il, ComKind::D3dInputLayout) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateInputLayout");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"elements\":[";
+      for (uint32_t i = 0; i < num; ++i) {
+        if (i) os << ",";
+        os << "{\"semantic\":\"" << JsonEsc(elems[i].SemanticName ? elems[i].SemanticName : "")
+           << "\",\"index\":" << elems[i].SemanticIndex
+           << ",\"format\":" << uint32_t(elems[i].Format)
+           << ",\"slot\":" << elems[i].InputSlot
+           << ",\"offset\":" << elems[i].AlignedByteOffset
+           << ",\"class\":" << uint32_t(elems[i].InputSlotClass)
+           << ",\"step\":" << elems[i].InstanceDataStepRate << "}";
+      }
+      os << "]}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_layouts.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1043,7 +1430,23 @@ HLE64(kD3d11Dll, __d3d_dev_create_vs, kCdecl) {
   if (!dev || !bc_va) return kEInvalidArg;
   ID3D11VertexShader* s = nullptr;
   HRESULT hr = dev->CreateVertexShader(GPtr(bc_va), bc_len, nullptr, ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dVertexShader) : 0);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dVertexShader) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateVertexShader");
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      auto it = g_blob_shader_meta.find(bc_va);
+      uint64_t h = (it != g_blob_shader_meta.end()) ? it->second.dxbc_hash : Fnv1a64(GPtr(bc_va), bc_len);
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"stage\":\"vs\",\"entry\":\""
+         << JsonEsc(it != g_blob_shader_meta.end() ? it->second.entry : "")
+         << "\",\"target\":\""
+         << JsonEsc(it != g_blob_shader_meta.end() ? it->second.target : "")
+         << "\",\"dxbc_size\":" << bc_len << ",\"dxbc_hash\":\"0x" << std::hex << h << "\"}";
+      g_manifest_shaders.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1067,7 +1470,23 @@ HLE64(kD3d11Dll, __d3d_dev_create_ps, kCdecl) {
   if (!dev || !bc_va) return kEInvalidArg;
   ID3D11PixelShader* s = nullptr;
   HRESULT hr = dev->CreatePixelShader(GPtr(bc_va), bc_len, nullptr, ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dPixelShader) : 0);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dPixelShader) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreatePixelShader");
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      auto it = g_blob_shader_meta.find(bc_va);
+      uint64_t h = (it != g_blob_shader_meta.end()) ? it->second.dxbc_hash : Fnv1a64(GPtr(bc_va), bc_len);
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"stage\":\"ps\",\"entry\":\""
+         << JsonEsc(it != g_blob_shader_meta.end() ? it->second.entry : "")
+         << "\",\"target\":\""
+         << JsonEsc(it != g_blob_shader_meta.end() ? it->second.target : "")
+         << "\",\"dxbc_size\":" << bc_len << ",\"dxbc_hash\":\"0x" << std::hex << h << "\"}";
+      g_manifest_shaders.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1077,9 +1496,28 @@ HLE64(kD3d11Dll, __d3d_dev_create_blend, kCdecl) {
   gaddr ppv = Arg(c, 2);
   if (!dev || !desc_va) return kEInvalidArg;
   ID3D11BlendState* s = nullptr;
-  HRESULT hr = dev->CreateBlendState(reinterpret_cast<const D3D11_BLEND_DESC*>(GPtr(desc_va)),
-                                     ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dBlendState) : 0);
+  auto* desc = reinterpret_cast<const D3D11_BLEND_DESC*>(GPtr(desc_va));
+  HRESULT hr = dev->CreateBlendState(desc, ppv ? &s : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dBlendState) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateBlendState");
+      const auto& rt = desc->RenderTarget[0];
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w)
+         << ",\"alpha_to_cov\":" << (desc->AlphaToCoverageEnable ? "true" : "false")
+         << ",\"indep\":" << (desc->IndependentBlendEnable ? "true" : "false")
+         << ",\"enable\":" << (rt.BlendEnable ? "true" : "false")
+         << ",\"src\":" << uint32_t(rt.SrcBlend) << ",\"dst\":" << uint32_t(rt.DestBlend)
+         << ",\"op\":" << uint32_t(rt.BlendOp)
+         << ",\"src_a\":" << uint32_t(rt.SrcBlendAlpha) << ",\"dst_a\":" << uint32_t(rt.DestBlendAlpha)
+         << ",\"op_a\":" << uint32_t(rt.BlendOpAlpha)
+         << ",\"write_mask\":" << uint32_t(rt.RenderTargetWriteMask) << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_blends.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1089,9 +1527,23 @@ HLE64(kD3d11Dll, __d3d_dev_create_ds, kCdecl) {
   gaddr ppv = Arg(c, 2);
   if (!dev || !desc_va) return kEInvalidArg;
   ID3D11DepthStencilState* s = nullptr;
-  HRESULT hr = dev->CreateDepthStencilState(
-      reinterpret_cast<const D3D11_DEPTH_STENCIL_DESC*>(GPtr(desc_va)), ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dDepthStencilState) : 0);
+  auto* desc = reinterpret_cast<const D3D11_DEPTH_STENCIL_DESC*>(GPtr(desc_va));
+  HRESULT hr = dev->CreateDepthStencilState(desc, ppv ? &s : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dDepthStencilState) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateDepthStencilState");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w)
+         << ",\"depth_enable\":" << (desc->DepthEnable ? "true" : "false")
+         << ",\"depth_write\":" << uint32_t(desc->DepthWriteMask)
+         << ",\"depth_func\":" << uint32_t(desc->DepthFunc)
+         << ",\"stencil_enable\":" << (desc->StencilEnable ? "true" : "false") << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_dss.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1101,9 +1553,21 @@ HLE64(kD3d11Dll, __d3d_dev_create_rast, kCdecl) {
   gaddr ppv = Arg(c, 2);
   if (!dev || !desc_va) return kEInvalidArg;
   ID3D11RasterizerState* s = nullptr;
-  HRESULT hr = dev->CreateRasterizerState(
-      reinterpret_cast<const D3D11_RASTERIZER_DESC*>(GPtr(desc_va)), ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dRasterizerState) : 0);
+  auto* desc = reinterpret_cast<const D3D11_RASTERIZER_DESC*>(GPtr(desc_va));
+  HRESULT hr = dev->CreateRasterizerState(desc, ppv ? &s : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dRasterizerState) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateRasterizerState");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"fill\":" << uint32_t(desc->FillMode)
+         << ",\"cull\":" << uint32_t(desc->CullMode)
+         << ",\"scissor\":" << (desc->ScissorEnable ? "true" : "false") << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_rasts.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1113,9 +1577,22 @@ HLE64(kD3d11Dll, __d3d_dev_create_sampler, kCdecl) {
   gaddr ppv = Arg(c, 2);
   if (!dev || !desc_va) return kEInvalidArg;
   ID3D11SamplerState* s = nullptr;
-  HRESULT hr = dev->CreateSamplerState(
-      reinterpret_cast<const D3D11_SAMPLER_DESC*>(GPtr(desc_va)), ppv ? &s : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dSamplerState) : 0);
+  auto* desc = reinterpret_cast<const D3D11_SAMPLER_DESC*>(GPtr(desc_va));
+  HRESULT hr = dev->CreateSamplerState(desc, ppv ? &s : nullptr);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dSamplerState) : 0;
+    Wr64(ppv, w);
+    if (w && ManifestActive()) {
+      RecordMethod("ID3D11Device::CreateSamplerState");
+      std::ostringstream os;
+      os << "{\"id\":" << ObjId(w) << ",\"filter\":" << uint32_t(desc->Filter)
+         << ",\"addr_u\":" << uint32_t(desc->AddressU)
+         << ",\"addr_v\":" << uint32_t(desc->AddressV)
+         << ",\"addr_w\":" << uint32_t(desc->AddressW) << "}";
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      g_manifest_samplers.push_back(os.str());
+    }
+  }
   return uint32_t(hr);
 }
 
@@ -1229,6 +1706,13 @@ size_t ShadowSizeFor(ID3D11Resource* res, uint32_t subresource,
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_cb, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::VSSetConstantBuffers");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"VSSetConstantBuffers\",\"slot\":" << uint32_t(Arg(c, 1))
+       << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11Buffer*> arr;
   UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
   ctx->VSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
@@ -1238,6 +1722,13 @@ HLE64(kD3d11Dll, __d3d_ctx_vs_set_cb, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_srv, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::PSSetShaderResources");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"PSSetShaderResources\",\"slot\":" << uint32_t(Arg(c, 1))
+       << ",\"srvs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11ShaderResourceView*> arr;
   UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
   ctx->PSSetShaderResources(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
@@ -1246,12 +1737,24 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_srv, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_shader, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->PSSetShader(Unwrap<ID3D11PixelShader>(Arg(c, 1)), nullptr, 0);
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::PSSetShader");
+    if (RecordingFrame())
+      RecordFrameEvent("{\"op\":\"PSSetShader\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
+    ctx->PSSetShader(Unwrap<ID3D11PixelShader>(Arg(c, 1)), nullptr, 0);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_samp, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::PSSetSamplers");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"PSSetSamplers\",\"slot\":" << uint32_t(Arg(c, 1))
+       << ",\"samplers\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11SamplerState*> arr;
   UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
   ctx->PSSetSamplers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
@@ -1260,17 +1763,41 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_samp, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_shader, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->VSSetShader(Unwrap<ID3D11VertexShader>(Arg(c, 1)), nullptr, 0);
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::VSSetShader");
+    if (RecordingFrame())
+      RecordFrameEvent("{\"op\":\"VSSetShader\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
+    ctx->VSSetShader(Unwrap<ID3D11VertexShader>(Arg(c, 1)), nullptr, 0);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_indexed, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->DrawIndexed(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), int32_t(Arg(c, 3)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::DrawIndexed");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"DrawIndexed\",\"count\":" << uint32_t(Arg(c, 1))
+         << ",\"start\":" << uint32_t(Arg(c, 2))
+         << ",\"base\":" << int32_t(Arg(c, 3)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->DrawIndexed(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), int32_t(Arg(c, 3)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->Draw(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::Draw");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"Draw\",\"count\":" << uint32_t(Arg(c, 1))
+         << ",\"start\":" << uint32_t(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->Draw(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+  }
   return 0;
 }
 
@@ -1289,6 +1816,13 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
   D3D11_MAPPED_SUBRESOURCE m{};
   HRESULT hr = ctx->Map(res, sub, map_type, map_flags, &m);
   if (FAILED(hr)) return uint32_t(hr);
+  RecordMethod("ID3D11DeviceContext::Map");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"Map\",\"res\":" << ObjId(res_guest) << ",\"sub\":" << sub
+       << ",\"type\":" << uint32_t(map_type) << "}";
+    RecordFrameEvent(os.str());
+  }
 
   size_t sz = ShadowSizeFor(res, sub, m);
   std::lock_guard<std::recursive_mutex> l(g_mu);
@@ -1332,12 +1866,20 @@ HLE64(kD3d11Dll, __d3d_ctx_unmap, kCdecl) {
     sh.host_ptr = nullptr;
   }
   ctx->Unmap(res, sub);
+  RecordMethod("ID3D11DeviceContext::Unmap");
   return 0;
 }
 
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_cb, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::PSSetConstantBuffers");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"PSSetConstantBuffers\",\"slot\":" << uint32_t(Arg(c, 1))
+       << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11Buffer*> arr;
   UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
   ctx->PSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
@@ -1346,13 +1888,25 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_cb, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_il, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->IASetInputLayout(Unwrap<ID3D11InputLayout>(Arg(c, 1)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::IASetInputLayout");
+    if (RecordingFrame())
+      RecordFrameEvent("{\"op\":\"IASetInputLayout\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
+    ctx->IASetInputLayout(Unwrap<ID3D11InputLayout>(Arg(c, 1)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_vb, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   uint32_t num = uint32_t(Arg(c, 2));
+  RecordMethod("ID3D11DeviceContext::IASetVertexBuffers");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"IASetVertexBuffers\",\"slot\":" << uint32_t(Arg(c, 1))
+       << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), num) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11Buffer*> arr;
   UnwrapArray(Arg(c, 3), num, arr);
   ctx->IASetVertexBuffers(uint32_t(Arg(c, 1)), num, Arg(c, 3) ? arr.data() : nullptr,
@@ -1362,21 +1916,49 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_vb, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_ib, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->IASetIndexBuffer(Unwrap<ID3D11Buffer>(Arg(c, 1)),
-                                 DXGI_FORMAT(uint32_t(Arg(c, 2))), uint32_t(Arg(c, 3)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::IASetIndexBuffer");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"IASetIndexBuffer\",\"buf\":" << ObjId(Arg(c, 1))
+         << ",\"format\":" << uint32_t(Arg(c, 2))
+         << ",\"offset\":" << uint32_t(Arg(c, 3)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->IASetIndexBuffer(Unwrap<ID3D11Buffer>(Arg(c, 1)),
+                          DXGI_FORMAT(uint32_t(Arg(c, 2))), uint32_t(Arg(c, 3)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_indexed_inst, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->DrawIndexedInstanced(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                                     uint32_t(Arg(c, 3)), int32_t(Arg(c, 4)),
-                                     uint32_t(Arg(c, 5)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::DrawIndexedInstanced");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"DrawIndexedInstanced\",\"idx_count\":" << uint32_t(Arg(c, 1))
+         << ",\"inst_count\":" << uint32_t(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->DrawIndexedInstanced(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
+                              uint32_t(Arg(c, 3)), int32_t(Arg(c, 4)),
+                              uint32_t(Arg(c, 5)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_inst, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->DrawInstanced(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                              uint32_t(Arg(c, 3)), uint32_t(Arg(c, 4)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::DrawInstanced");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"DrawInstanced\",\"vtx_count\":" << uint32_t(Arg(c, 1))
+         << ",\"inst_count\":" << uint32_t(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->DrawInstanced(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
+                       uint32_t(Arg(c, 3)), uint32_t(Arg(c, 4)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_gs_set_cb, kCdecl) {
@@ -1395,7 +1977,12 @@ HLE64(kD3d11Dll, __d3d_ctx_gs_set_shader, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_topo, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY(uint32_t(Arg(c, 1))));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::IASetPrimitiveTopology");
+    if (RecordingFrame())
+      RecordFrameEvent("{\"op\":\"IASetPrimitiveTopology\",\"topo\":" + std::to_string(uint32_t(Arg(c, 1))) + "}");
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY(uint32_t(Arg(c, 1))));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_srv, kCdecl) {
@@ -1436,6 +2023,13 @@ HLE64(kD3d11Dll, __d3d_ctx_get_data, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::OMSetRenderTargets");
+  if (RecordingFrame()) {
+    std::ostringstream os;
+    os << "{\"op\":\"OMSetRenderTargets\",\"rtvs\":" << ObjIdArrayJson(Arg(c, 2), uint32_t(Arg(c, 1)))
+       << ",\"dsv\":" << ObjId(Arg(c, 3)) << "}";
+    RecordFrameEvent(os.str());
+  }
   std::vector<ID3D11RenderTargetView*> rtvs;
   UnwrapArray(Arg(c, 2), uint32_t(Arg(c, 1)), rtvs);
   ctx->OMSetRenderTargets(uint32_t(Arg(c, 1)), Arg(c, 2) ? rtvs.data() : nullptr,
@@ -1445,6 +2039,9 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  RecordMethod("ID3D11DeviceContext::OMSetBlendState");
+  if (RecordingFrame())
+    RecordFrameEvent("{\"op\":\"OMSetBlendState\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
   ctx->OMSetBlendState(Unwrap<ID3D11BlendState>(Arg(c, 1)),
                        Arg(c, 2) ? reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2))) : nullptr,
                        uint32_t(Arg(c, 3)));
@@ -1452,68 +2049,150 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_ds, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->OMSetDepthStencilState(Unwrap<ID3D11DepthStencilState>(Arg(c, 1)),
-                                       uint32_t(Arg(c, 2)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::OMSetDepthStencilState");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"OMSetDepthStencilState\",\"id\":" << ObjId(Arg(c, 1))
+         << ",\"stencil_ref\":" << uint32_t(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->OMSetDepthStencilState(Unwrap<ID3D11DepthStencilState>(Arg(c, 1)),
+                                uint32_t(Arg(c, 2)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_auto, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->DrawAuto();
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::DrawAuto");
+    ctx->DrawAuto();
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_state, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->RSSetState(Unwrap<ID3D11RasterizerState>(Arg(c, 1)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::RSSetState");
+    if (RecordingFrame())
+      RecordFrameEvent("{\"op\":\"RSSetState\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
+    ctx->RSSetState(Unwrap<ID3D11RasterizerState>(Arg(c, 1)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_vp, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->RSSetViewports(uint32_t(Arg(c, 1)),
-                               Arg(c, 2) ? reinterpret_cast<const D3D11_VIEWPORT*>(GPtr(Arg(c, 2))) : nullptr);
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::RSSetViewports");
+    uint32_t count = uint32_t(Arg(c, 1));
+    auto* vps = Arg(c, 2) ? reinterpret_cast<const D3D11_VIEWPORT*>(GPtr(Arg(c, 2))) : nullptr;
+    if (RecordingFrame() && count && vps) {
+      std::ostringstream os;
+      os << "{\"op\":\"RSSetViewports\",\"x\":" << vps[0].TopLeftX
+         << ",\"y\":" << vps[0].TopLeftY
+         << ",\"w\":" << vps[0].Width << ",\"h\":" << vps[0].Height << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->RSSetViewports(count, vps);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_scissor, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->RSSetScissorRects(uint32_t(Arg(c, 1)),
-                                  Arg(c, 2) ? reinterpret_cast<const D3D11_RECT*>(GPtr(Arg(c, 2))) : nullptr);
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::RSSetScissorRects");
+    uint32_t count = uint32_t(Arg(c, 1));
+    auto* rects = Arg(c, 2) ? reinterpret_cast<const D3D11_RECT*>(GPtr(Arg(c, 2))) : nullptr;
+    if (RecordingFrame() && count && rects) {
+      std::ostringstream os;
+      os << "{\"op\":\"RSSetScissorRects\",\"l\":" << rects[0].left
+         << ",\"t\":" << rects[0].top
+         << ",\"r\":" << rects[0].right << ",\"b\":" << rects[0].bottom << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->RSSetScissorRects(count, rects);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_copy_subres, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->CopySubresourceRegion(
-      Unwrap<ID3D11Resource>(Arg(c, 1)), uint32_t(Arg(c, 2)), uint32_t(Arg(c, 3)),
-      uint32_t(Arg(c, 4)), uint32_t(Arg(c, 5)), Unwrap<ID3D11Resource>(Arg(c, 6)),
-      uint32_t(Arg(c, 7)),
-      Arg(c, 8) ? reinterpret_cast<const D3D11_BOX*>(GPtr(Arg(c, 8))) : nullptr);
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::CopySubresourceRegion");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"CopySubresourceRegion\",\"dst\":" << ObjId(Arg(c, 1))
+         << ",\"src\":" << ObjId(Arg(c, 6)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->CopySubresourceRegion(
+        Unwrap<ID3D11Resource>(Arg(c, 1)), uint32_t(Arg(c, 2)), uint32_t(Arg(c, 3)),
+        uint32_t(Arg(c, 4)), uint32_t(Arg(c, 5)), Unwrap<ID3D11Resource>(Arg(c, 6)),
+        uint32_t(Arg(c, 7)),
+        Arg(c, 8) ? reinterpret_cast<const D3D11_BOX*>(GPtr(Arg(c, 8))) : nullptr);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_copy_res, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->CopyResource(Unwrap<ID3D11Resource>(Arg(c, 1)),
-                             Unwrap<ID3D11Resource>(Arg(c, 2)));
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::CopyResource");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"CopyResource\",\"dst\":" << ObjId(Arg(c, 1))
+         << ",\"src\":" << ObjId(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->CopyResource(Unwrap<ID3D11Resource>(Arg(c, 1)),
+                      Unwrap<ID3D11Resource>(Arg(c, 2)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_update_subres, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx && Arg(c, 4))
+  if (ctx && Arg(c, 4)) {
+    RecordMethod("ID3D11DeviceContext::UpdateSubresource");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"UpdateSubresource\",\"dst\":" << ObjId(Arg(c, 1))
+         << ",\"sub\":" << uint32_t(Arg(c, 2)) << "}";
+      RecordFrameEvent(os.str());
+    }
     ctx->UpdateSubresource(
         Unwrap<ID3D11Resource>(Arg(c, 1)), uint32_t(Arg(c, 2)),
         Arg(c, 3) ? reinterpret_cast<const D3D11_BOX*>(GPtr(Arg(c, 3))) : nullptr,
         GPtr(Arg(c, 4)), uint32_t(Arg(c, 5)), uint32_t(Arg(c, 6)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx && Arg(c, 2))
-    ctx->ClearRenderTargetView(Unwrap<ID3D11RenderTargetView>(Arg(c, 1)),
-                               reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2))));
+  if (ctx && Arg(c, 2)) {
+    RecordMethod("ID3D11DeviceContext::ClearRenderTargetView");
+    auto* rgba = reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2)));
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"ClearRenderTargetView\",\"rtv\":" << ObjId(Arg(c, 1))
+         << ",\"rgba\":[" << rgba[0] << "," << rgba[1] << "," << rgba[2] << "," << rgba[3] << "]}";
+      RecordFrameEvent(os.str());
+    }
+    ctx->ClearRenderTargetView(Unwrap<ID3D11RenderTargetView>(Arg(c, 1)), rgba);
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_dsv, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx)
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::ClearDepthStencilView");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"ClearDepthStencilView\",\"dsv\":" << ObjId(Arg(c, 1))
+         << ",\"flags\":" << uint32_t(Arg(c, 2))
+         << ",\"depth\":" << ArgF(c, 3) << "}";
+      RecordFrameEvent(os.str());
+    }
     ctx->ClearDepthStencilView(Unwrap<ID3D11DepthStencilView>(Arg(c, 1)),
                                uint32_t(Arg(c, 2)), ArgF(c, 3), uint8_t(Arg(c, 4)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_gen_mips, kCdecl) {
@@ -1523,10 +2202,18 @@ HLE64(kD3d11Dll, __d3d_ctx_gen_mips, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_resolve, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx)
+  if (ctx) {
+    RecordMethod("ID3D11DeviceContext::ResolveSubresource");
+    if (RecordingFrame()) {
+      std::ostringstream os;
+      os << "{\"op\":\"ResolveSubresource\",\"dst\":" << ObjId(Arg(c, 1))
+         << ",\"src\":" << ObjId(Arg(c, 3)) << ",\"fmt\":" << uint32_t(Arg(c, 5)) << "}";
+      RecordFrameEvent(os.str());
+    }
     ctx->ResolveSubresource(Unwrap<ID3D11Resource>(Arg(c, 1)), uint32_t(Arg(c, 2)),
                             Unwrap<ID3D11Resource>(Arg(c, 3)), uint32_t(Arg(c, 4)),
                             DXGI_FORMAT(uint32_t(Arg(c, 5))));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_state, kCdecl) {
@@ -1809,6 +2496,15 @@ HLE64(kD3d11Dll, D3D11CreateDeviceAndSwapChain, 12) {
   if (pp_dev) Wr64(pp_dev, (SUCCEEDED(hr) && dev) ? WrapCom(dev, ComKind::D3dDevice) : 0);
   if (p_fl && SUCCEEDED(hr)) Wr32(p_fl, uint32_t(out_fl));
   if (pp_ctx) Wr64(pp_ctx, (SUCCEEDED(hr) && ctx) ? WrapCom(ctx, ComKind::D3dContext) : 0);
+  if (SUCCEEDED(hr) && sc && sc_desc_va && ManifestActive()) {
+    RecordMethod("d3d11!D3D11CreateDeviceAndSwapChain");
+    std::ostringstream os;
+    os << "{\"width\":" << sc_desc.BufferDesc.Width << ",\"height\":" << sc_desc.BufferDesc.Height
+       << ",\"format\":" << uint32_t(sc_desc.BufferDesc.Format)
+       << ",\"buffer_count\":" << sc_desc.BufferCount << "}";
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    g_manifest_swapchain = os.str();
+  }
   std::fprintf(stderr, "[d3d11] D3D11CreateDeviceAndSwapChain -> hr=0x%08X fl=0x%X\n",
                uint32_t(hr), uint32_t(out_fl));
   return uint32_t(hr);
@@ -1882,7 +2578,17 @@ HLE64(kCompilerDll, D3DCompile, 11) {
     if (pp_err) Wr64(pp_err, WrapBlob(messages, std::strlen(messages) + 1));
     vkd3d_shader_free_messages(messages);
   }
-  Wr64(pp_code, WrapBlob(out_code.code, out_code.size));
+  gaddr blob = WrapBlob(out_code.code, out_code.size);
+  if (ManifestActive()) {
+    RecordMethod("d3dcompiler_47!D3DCompile");
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    auto it = g_by_guest.find(blob);
+    if (it != g_by_guest.end() && it->second.blob_buf) {
+      g_blob_shader_meta[it->second.blob_buf] = {
+          entry, target, out_code.size, Fnv1a64(out_code.code, out_code.size)};
+    }
+  }
+  Wr64(pp_code, blob);
   std::fprintf(stderr, "[d3dcompiler] D3DCompile(%s, %s, %s) -> %zu bytes DXBC\n",
                src_name.c_str(), entry.c_str(), target.c_str(), out_code.size);
   vkd3d_shader_free_shader_code(&out_code);
