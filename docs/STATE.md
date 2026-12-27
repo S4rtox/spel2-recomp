@@ -1,14 +1,14 @@
 # Current State
-- **Milestone:** M2 (Dynamic Indirect-Call Capture) — COMPILE/LINK GATE VERIFIED; AWAITING INTERACTIVE FRIDA CAPTURE OR TAG APPROVAL
+- **Milestone:** M3 (Headless Boot & OS/Memory/Stub HLE) — IN PROGRESS
 - **Branch:** main
-- **Last Checkpoint Tag:** `checkpoint/m1-audit-complete`
+- **Last Checkpoint Tag:** `checkpoint/m2-icalls-captured`
 - **Last Smoke Result:** PASS (`build/dev/spel2_recomp` 33 MiB x86-64 ELF compiled & linked from 94 lifted files / 11,237 funcs; `ldd` resolved; 56/56 SwARc CTests in 90.26s)
 - **Last Verified Command:** `./scripts/dk dev ./scripts/smoke.sh`
 
 ## Active Queue (Next 1–3 Tasks)
-1. Optional interactive M2 Frida pass (`./scripts/capture_icalls.sh --fetch-frida`, `--run`, `--merge`) across menus, Camp, and all biomes, OR approve tagging `checkpoint/m2-icalls-captured` as-is
-2. M3: Support `Spel2.exe`'s 2 static TLS callbacks (`0x162d07710`, `0x162d07778`) in SwARc (`patches/swarc/`), then resolve `[UNIMPL] <dll>!<func>` traps one by one
-3. M3: Add `src/hle/memory_39bit.cpp`, `src/hle/win32_fs.cpp` (`CreateFileA`/`CreateFileMappingA` self-reads), `src/hle/steam_stub.cpp`, `src/hle/discord_stub.cpp`
+1. M3: Support `Spel2.exe`'s 2 static TLS callbacks (`0x162d07710`, `0x162d07778`) in SwARc (`patches/swarc/0003-win32-static-tls-callbacks.patch`)
+2. M3: Add `src/hle/memory_39bit.{h,cpp}`, `src/hle/win32_fs.cpp` (`CreateFileA`/`CreateFileMappingA` self-reads), and x64 file mapping patch (`0004`)
+3. M3: Iteratively resolve `[UNIMPL] <dll>!<func>` traps (Win32/UCRT/`MSVCP140`, `steam_stub`, `discord_stub`) until headless boot reaches `D3D11CreateDevice`
 
 ## Settled Facts (Do Not Re-Investigate)
 - Target binary: 64-bit Windows Steam `Spel2.exe` (DRM-free; 585,350,144 bytes; SHA-256 `15a31692700c3c9471d21a0c4cc5ddf74ff2aac965d7c6fff92ff75fe9636e54`; image base `0x140000000`, entry RVA `0x22d08784`)
