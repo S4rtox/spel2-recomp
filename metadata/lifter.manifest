@@ -5,6 +5,9 @@
 # treat coincidental pointers into the ~579 MiB embedded .assets prefix as code.
 text_lo 1627E7EE0  # min(.pdata.BeginAddress) = 0x140000000 + 0x227e7ee0
 
+# Mark __intrinsic_setjmp import thunk so callers record SJ = rsp and catch GuestResume.
+setjmp 162D08F00
+
 # Statically linked decompression/hashing candidates observed in M1 audit
 # (candidates for optional `native` host replacement during M3/M6 profiling;
 # ref: espi0207/mewdroid-duo & sp00nznet/pcrecomp):
