@@ -12,7 +12,13 @@ set(SPEL2_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated" CACHE PATH
 recomp_add_lifted(spel2_lifted "${SPEL2_GENERATED_DIR}")
 
 if(TARGET spel2_lifted)
-  add_executable(spel2_recomp src/main.cpp $<TARGET_OBJECTS:spel2_lifted>)
+  add_executable(spel2_recomp
+    src/main.cpp
+    src/hle/memory_39bit.cpp
+    src/hle/win32_fs.cpp
+    $<TARGET_OBJECTS:spel2_lifted>
+  )
+  target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_features(spel2_recomp PRIVATE cxx_std_20)
   target_link_libraries(spel2_recomp PRIVATE
     recomp_win32

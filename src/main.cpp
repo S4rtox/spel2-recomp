@@ -1,5 +1,6 @@
 // Clean-room stub runtime entry point for lifted Spelunky 2 (Spel2.exe).
 
+#include "hle/memory_39bit.h"
 #include "win32/process.h"
 
 #include <cstdio>
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
   cfg.guest_dir = "C:\\Spelunky 2";
   cfg.exe_name = "Spel2.exe";
   cfg.fullscreen = recomp::win32::GameConfig::Fullscreen::Window;
+  cfg.virtual_alloc_hint = &spel2::ClampVirtualAllocHint;
 
   return recomp::RunProcess(cfg, exe_path, game_dir, game_args);
 }

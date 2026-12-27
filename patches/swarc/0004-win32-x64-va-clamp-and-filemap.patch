@@ -1,0 +1,122 @@
+--- a/platforms/win32/src/win32/process.h	2026-12-27 02:27:06.157272856 -0600
++++ b/platforms/win32/src/win32/process.h	2026-12-27 14:08:19.470815593 -0600
+@@ -77,6 +77,10 @@
+     uint32_t base = 0;  // the lifter's --base for it; 0 = preferred base
+   };
+   std::vector<LiftedDll> lifted_dlls;
++
++  // Optional hook to rewrite VirtualAlloc(MEM_RESERVE) lpAddress hints
++  // (e.g. clamping high 64-bit hints into the arena / 39-bit Android VA).
++  gaddr (*virtual_alloc_hint)(gaddr addr, uint64_t size, uint32_t type) = nullptr;
+ };
+ 
+ }  // namespace win32
+--- a/platforms/win32/src/win32/kernel32.cpp	2026-12-27 02:27:06.156272849 -0600
++++ b/platforms/win32/src/win32/kernel32.cpp	2026-12-27 14:08:19.470924177 -0600
+@@ -654,6 +654,8 @@
+   // MEM_COMMIT with no address reserves and commits, like MEM_RESERVE|COMMIT.
+   if (!addr && (type & kMemCommit)) type |= kMemReserve;
+   if (type & kMemReserve) {
++    if (addr && g_win32->game.virtual_alloc_hint)
++      addr = g_win32->game.virtual_alloc_hint(addr, size, type);
+     // A reservation starts at the address rounded down to 64 KiB and covers
+     // every page of [addr, addr + size); MEM_COMMIT commits all of it, and
+     // the result is the reservation's base.
+--- a/platforms/win32/src/win32/kernel32_sync.cpp	2026-12-27 02:27:06.157272856 -0600
++++ b/platforms/win32/src/win32/kernel32_sync.cpp	2026-12-27 14:08:19.471006212 -0600
+@@ -687,18 +687,19 @@
+   int fd = -1;          // -1: pagefile-backed (anonymous, shared)
+   uint64_t size = 0;
+   bool writable = false;
+-  uint32_t anon_base = 0;  // for pagefile-backed: one shared guest block
++  gaddr anon_base = 0;  // for pagefile-backed: one shared guest block
+   ~MappingObject() override {
+     if (fd >= 0) close(fd);
+   }
+ };
+ 
+ std::mutex g_views_mu;
+-std::set<uint32_t> g_views;  // guest bases of file views
++std::set<gaddr> g_views;  // guest bases of file views
+ 
+-HLE("kernel32.dll", CreateFileMappingA, 6) {
+-  uint32_t file = Arg(c, 0), prot = Arg(c, 2), size_hi = Arg(c, 3),
+-           size_lo = Arg(c, 4), name = Arg(c, 5);
++HLE64("kernel32.dll", CreateFileMappingA, 6) {
++  uint32_t file = uint32_t(Arg(c, 0)), prot = uint32_t(Arg(c, 2)),
++           size_hi = uint32_t(Arg(c, 3)), size_lo = uint32_t(Arg(c, 4));
++  gaddr name = Arg(c, 5);
+   auto m = std::make_shared<MappingObject>();
+   m->writable = prot == kPageReadWrite || prot == kPageWriteCopy ||
+                 prot == kPageExecuteReadWrite;
+@@ -716,23 +717,23 @@
+     if (!m->size) m->size = uint64_t(st.st_size);
+   } else {
+     // Pagefile-backed shared memory: one guest block shared by all views.
+-    uint32_t base = g_proc->vm.Reserve(0, uint32_t(m->size));
++    gaddr base = g_proc->vm.Reserve(0, m->size);
+     if (!base) {
+       SetLastError(kErrorNotEnoughMemory);
+       return 0;
+     }
+-    g_proc->vm.Commit(base, uint32_t(m->size), Prot::RW);
++    g_proc->vm.Commit(base, m->size, Prot::RW);
+     m->anon_base = base;
+   }
+-  return CreateNamed(NameOf(name), [&] { return m; });
++  return HandleRet(CreateNamed(NameOf(name), [&] { return m; }));
+ }
+ 
+-HLE("kernel32.dll", OpenFileMappingA, 3) {
+-  return OpenNamed(Arg(c, 2), KObject::Type::Mapping);
++HLE64("kernel32.dll", OpenFileMappingA, 3) {
++  return HandleRet(OpenNamed(Arg(c, 2), KObject::Type::Mapping));
+ }
+ 
+-uint32_t MapView(uint32_t h, uint32_t access, uint32_t off_hi, uint32_t off_lo,
+-                 uint32_t size, uint32_t want_base) {
++gaddr MapView(uint32_t h, uint32_t access, uint32_t off_hi, uint32_t off_lo,
++              uint64_t size, gaddr want_base) {
+   auto m = std::dynamic_pointer_cast<MappingObject>(GetHandle(h));
+   if (!m) {
+     SetLastError(kErrorInvalidHandle);
+@@ -741,10 +742,10 @@
+   uint64_t off = (uint64_t(off_hi) << 32) | off_lo;
+   if (m->anon_base) {
+     if (want_base) return 0;
+-    return m->anon_base + uint32_t(off);
++    return m->anon_base + off;
+   }
+-  if (!size) size = uint32_t(m->size - off);
+-  uint32_t base = g_proc->vm.Reserve(want_base, size);
++  if (!size) size = m->size - off;
++  gaddr base = g_proc->vm.Reserve(want_base, size);
+   if (!base) {
+     SetLastError(kErrorNotEnoughMemory);
+     return 0;
+@@ -767,17 +768,18 @@
+   return base;
+ }
+ 
+-HLE("kernel32.dll", MapViewOfFile, 5) {
+-  return MapView(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4), 0);
++HLE64("kernel32.dll", MapViewOfFile, 5) {
++  return MapView(uint32_t(Arg(c, 0)), uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
++                 uint32_t(Arg(c, 3)), Arg(c, 4), 0);
+ }
+ 
+-HLE("kernel32.dll", MapViewOfFileEx, 6) {
+-  return MapView(Arg(c, 0), Arg(c, 1), Arg(c, 2), Arg(c, 3), Arg(c, 4),
+-                 Arg(c, 5));
++HLE64("kernel32.dll", MapViewOfFileEx, 6) {
++  return MapView(uint32_t(Arg(c, 0)), uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
++                 uint32_t(Arg(c, 3)), Arg(c, 4), Arg(c, 5));
+ }
+ 
+-HLE("kernel32.dll", UnmapViewOfFile, 1) {
+-  uint32_t base = Arg(c, 0);
++HLE64("kernel32.dll", UnmapViewOfFile, 1) {
++  gaddr base = Arg(c, 0);
+   {
+     std::lock_guard<std::mutex> l(g_views_mu);
+     if (!g_views.erase(base)) return 1;  // pagefile views: nothing to do
