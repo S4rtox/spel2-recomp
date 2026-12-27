@@ -11,6 +11,7 @@ Fixed M0–M7 phases, machine-verifiable exit gates, and annotated Git checkpoin
   - Record SHA-256 into `metadata/supported_builds.json`.
   - Dump full IAT (every imported DLL + function), `.pdata` `RUNTIME_FUNCTION` boundaries, and verify whether FMOD is dynamically imported or statically linked.
   - Export Ghidra symbols/jump tables via SwARc's `tools/ghidra` and `tools/pe_symbols.py`.
+  - Verify SwARc/Ghidra captures frameless leaf functions and split chunks omitted by MSVC x64 `.pdata`, `DIR64` `.text` relocations, `lea r64, [rip+disp]` callbacks, and `jmp rel32` thunks; catalog statically linked decompression/hashing libraries (e.g., `zlib`/`miniz`/`zstd`) as `metadata/lifter.manifest` native-host candidates (ref: `espi0207/mewdroid-duo`, `sp00nznet/pcrecomp`).
   - Inspect embedded asset formats and `shaders.hlsl` via `modlunky2` to confirm texture formats (checking BCn usage for Mali) and shader compile path (`D3DCompile` vs precompiled DXBC).
 - Record settled facts in `docs/STATE.md`.
 - **Exit gate:** `recomp_lift --exe /input/spelunky2/Spel2.exe ...` completes into `build/generated/` with 0 fatal decode errors.
@@ -39,17 +40,18 @@ Fixed M0–M7 phases, machine-verifiable exit gates, and annotated Git checkpoin
 - Parse the M4 RenderDoc capture into an exact manifest of every `ID3D11Device`, `ID3D11DeviceContext`, `IDXGISwapChain` method, blend state, render target, and texture format used.
 - Implement `src/hle/gfx/d3d11_sdlgpu.cpp` over SDL3 `SDL_GPU` (Vulkan) strictly for that recorded subset.
 - Implement `src/shaders/` build-time shader translation (HLSL/DXBC -> SPIR-V via `dxc`/`spirv-cross`) bound by hash in `CreateVertexShader`/`CreatePixelShader`.
-- If M1 found BCn textures that glitch on Mali, add build-time transcoding (ASTC or RGBA8) to the asset packager.
+- If M1 found BCn textures that glitch on Mali, add build-time transcoding (ASTC or RGBA8) to the asset packager (build-time BCn/DXT decoding for Mali-G720 validated by `mewdroid-duo`/`pcrecomp`).
 - **Exit gate:** Visual parity on Linux between `d3d11_sdlgpu` and `d3d11_dxvk` reference frames (Y-axis orientation, alpha blending, liquids, lighting, LUT colors).
 
 ## M6: Android ARM64 Cross-Compile & POCO X8 Pro Bringup (`checkpoint/m6-android-boot`)
-- Cross-compile `libspel2.so` (`arm64-v8a`) inside `android` (`aarch64-linux-android29-clang++`, `lld`, `-O2`, ThinLTO).
-- Link SDL3 Android + user-supplied FMOD Android ARM64 `.so`s; package Gradle APK with precompiled SPIR-V shaders and user asset payload.
+- Cross-compile `libspel2.so` (`arm64-v8a`) inside `android` (`aarch64-linux-android29-clang++`, `lld`, `-O2`, ThinLTO), referencing `BelmanteGu/CelesteAndroid` for SDL3 (`SDL_GPU` Vulkan + GLES fallback) NDK r27 cross-compile setup, `SDLActivity` + `org.fmod.FMOD.init` Java glue, and two-process (`:game`) Android lifecycle isolation.
+- Link SDL3 Android + user-supplied FMOD Android ARM64 `.so`s; package Gradle APK with precompiled SPIR-V shaders and user asset payload (ref: `mewdroid-duo` clean-room Docker/NDK packaging + in-app game-data import flow).
 - Deploy via `adb install` to POCO X8 Pro (Dimensity 8500-Ultra / Mali-G720 MC8) and validate via `adb logcat`: 39-bit VA allocations, Mali-G720 Vulkan/`SDL_GPU` pipeline creation, and FMOD bus volumes.
 - **Exit gate:** Boots, renders cleanly, plays audio, and runs stably on POCO X8 Pro with a controller.
 
 ## M7: End-User Builder CLI & Touch Controls (`checkpoint/m7-builder-release`)
 - Finalize `./scripts/build-android.sh --game-dir <path> --fmod-sdk <path> --out spel2-android.apk` running inside `android` (validates SHA-256 -> lifts -> compiles shaders -> cross-compiles -> builds signed local APK).
-- Add configurable SDL3 touch overlay + aspect-ratio/safe-area handling (referencing `jevonlipsey/spelunky2-43aspect`).
+- Add configurable SDL3 touch overlay + aspect-ratio/safe-area handling (referencing `jevonlipsey/spelunky2-43aspect`), plus `CelesteAndroid` SDL3 Android landscape/Esc lifecycle fixes and save import/export + Android cloud-backup exclusions.
+- Document optional post-M7 Cranelift/`iced-x86` on-device JIT path (ref: `mewdroid-duo`/`pcrecomp`).
 - Complete clean-room `README.md`.
 - **Exit gate:** Fresh clone + `./scripts/build-android.sh` builds a working APK from a stock Steam install with zero manual steps.
