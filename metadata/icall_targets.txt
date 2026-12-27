@@ -1,0 +1,3 @@
+# Dynamically captured indirect branch target RVAs inside Spel2.exe.
+# Clean-room policy: hex RVAs and optional comments/labels only.
+# Populated during M2.

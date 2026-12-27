@@ -1,0 +1,62 @@
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openjdk-21-jdk-headless \
+        cmake \
+        ninja-build \
+        ccache \
+        python3 \
+        git \
+        curl \
+        unzip \
+        zip \
+        ca-certificates \
+        pkg-config \
+        clang \
+        lld \
+        glslang-tools \
+        spirv-cross \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    ANDROID_NDK_HOME=/opt/android-sdk/ndk/27.2.12479018 \
+    ANDROID_NDK_ROOT=/opt/android-sdk/ndk/27.2.12479018 \
+    GRADLE_USER_HOME=/cache/gradle \
+    CCACHE_DIR=/cache/ccache \
+    HOME=/cache/home
+
+ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/build-tools/35.0.0:${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin:${PATH}"
+
+ARG CMDLINE_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+RUN set -euo pipefail \
+    && mkdir -p "${ANDROID_HOME}/cmdline-tools" /tmp/android-tools \
+    && curl -fsSL "$CMDLINE_TOOLS_URL" -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d /tmp/android-tools \
+    && mv /tmp/android-tools/cmdline-tools "${ANDROID_HOME}/cmdline-tools/latest" \
+    && rm -rf /tmp/android-tools /tmp/cmdline-tools.zip \
+    && (yes | sdkmanager --licenses > /dev/null || true) \
+    && sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+
+ARG GRADLE_VERSION="8.11.1"
+ARG GRADLE_URL="https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+RUN set -euo pipefail \
+    && mkdir -p /opt/gradle \
+    && curl -fsSL "$GRADLE_URL" -o /tmp/gradle.zip \
+    && unzip -q /tmp/gradle.zip -d /opt/gradle \
+    && ln -sf "/opt/gradle/gradle-${GRADLE_VERSION}/bin/gradle" /usr/local/bin/gradle \
+    && rm -f /tmp/gradle.zip
+
+RUN aarch64-linux-android29-clang++ --version \
+    && ld.lld --version \
+    && gradle --version
+
+RUN git config --system --add safe.directory '*' \
+    && mkdir -p /cache/ccache /cache/gradle /cache/build /cache/home /workspace /input/spelunky2 /input/fmod \
+    && chmod -R 1777 /cache
+
+WORKDIR /workspace

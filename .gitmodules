@@ -1,0 +1,3 @@
+[submodule "third_party/SwARc"]
+	path = third_party/SwARc
+	url = https://github.com/JTM-rootstorm/SwARc.git

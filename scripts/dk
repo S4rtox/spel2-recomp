@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  echo "Usage: $0 <dev|ghidra|android> <command...>" >&2
+  echo "       $0 build [service...]" >&2
+  exit 2
+}
+
+if [[ $# -lt 1 ]]; then
+  usage
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+mkdir -p "$REPO_ROOT/.empty_input" "$REPO_ROOT/.empty_fmod"
+
+export HOST_UID="$(id -u)"
+export HOST_GID="$(id -g)"
+
+COMPOSE=(docker compose --project-directory "$REPO_ROOT" -f "$REPO_ROOT/docker/compose.yaml")
+
+if [[ "$1" == "build" ]]; then
+  shift
+  exec "${COMPOSE[@]}" build "$@"
+fi
+
+SERVICE="$1"
+shift
+
+case "$SERVICE" in
+  dev|ghidra|android) ;;
+  *)
+    echo "Unknown service: $SERVICE" >&2
+    usage
+    ;;
+esac
+
+if [[ $# -lt 1 ]]; then
+  usage
+fi
+
+TTY_FLAGS=()
+if [[ ! -t 0 ]]; then
+  TTY_FLAGS+=(-T)
+fi
+
+exec "${COMPOSE[@]}" run --rm "${TTY_FLAGS[@]}" "$SERVICE" "$@"

@@ -1,0 +1,76 @@
+FROM debian:sid-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        clang \
+        lld \
+        llvm-dev \
+        cmake \
+        ninja-build \
+        ccache \
+        pkg-config \
+        make \
+        git \
+        curl \
+        ca-certificates \
+        unzip \
+        xz-utils \
+        python3 \
+        python3-pip \
+        python3-venv \
+        libsdl3-dev \
+        libdxvk-native-dev \
+        glslang-dev \
+        glslang-tools \
+        spirv-cross \
+        libspirv-cross-c-shared-dev \
+        libavformat-dev \
+        libavcodec-dev \
+        libavutil-dev \
+        libswscale-dev \
+        libfreetype-dev \
+        libfontconfig-dev \
+        libvulkan-dev \
+        mesa-vulkan-drivers \
+        vulkan-tools \
+        gdb \
+        lldb \
+        xvfb \
+        xauth \
+        procps \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Microsoft DirectX Shader Compiler (DXC) Linux release
+ARG DXC_URL="https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/linux_dxc_2026_11_25.x86_x64.tar.gz"
+RUN set -euo pipefail \
+    && mkdir -p /tmp/dxc \
+    && curl -fsSL "$DXC_URL" -o /tmp/dxc.tar.gz \
+    && tar -xzf /tmp/dxc.tar.gz -C /tmp/dxc \
+    && install -m 0755 /tmp/dxc/bin/dxc* /usr/local/bin/ \
+    && cp -a /tmp/dxc/lib/libdx*.so* /usr/local/lib/ \
+    && mkdir -p /usr/local/include \
+    && cp -a /tmp/dxc/include/* /usr/local/include/ \
+    && ldconfig \
+    && rm -rf /tmp/dxc /tmp/dxc.tar.gz \
+    && dxc --version
+
+# Verify SDL3 >= 3.4 (required by SwARc) and LLVM prefix discovery
+RUN pkg-config --atleast-version=3.4 sdl3 \
+    && pkg-config --modversion sdl3 \
+    && llvm-config --prefix
+
+RUN git config --system --add safe.directory '*' \
+    && mkdir -p /cache/ccache /cache/build /cache/home /cache/xdg /workspace /input/spelunky2 /input/fmod \
+    && chmod -R 1777 /cache
+
+ENV CC=clang \
+    CXX=clang++ \
+    CCACHE_DIR=/cache/ccache \
+    HOME=/cache/home \
+    XDG_CACHE_HOME=/cache/xdg \
+    DXVK_WSI_DRIVER=SDL3
+
+WORKDIR /workspace

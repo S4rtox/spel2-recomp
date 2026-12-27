@@ -1,0 +1,34 @@
+# Build & ephemeral outputs
+build/
+vendor/
+dist/
+out/
+extracted/
+generated/
+.empty_input/
+.empty_fmod/
+.env
+
+# Game binaries, proprietary SDKs, assets, & shaders
+*.exe
+*.dll
+*.so
+*.so.*
+*.apk
+*.aab
+*.bank
+*.wad
+*.dds
+*.spv
+*.dxbc
+*.hlsl
+
+# Python / tooling / OS caches
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.cache/
+.ccache/
+compile_commands.json
+.DS_Store

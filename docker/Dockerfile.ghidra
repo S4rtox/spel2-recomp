@@ -1,0 +1,43 @@
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        openjdk-21-jdk-headless \
+        python3 \
+        python3-pip \
+        python3-venv \
+        git \
+        curl \
+        unzip \
+        ca-certificates \
+        file \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG GHIDRA_URL="https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.2_build/ghidra_12.2_PUBLIC_20261016.zip"
+RUN set -euo pipefail \
+    && mkdir -p /tmp/ghidra_extract \
+    && curl -fsSL "$GHIDRA_URL" -o /tmp/ghidra.zip \
+    && unzip -q /tmp/ghidra.zip -d /tmp/ghidra_extract \
+    && mv /tmp/ghidra_extract/ghidra_* /opt/ghidra \
+    && ln -sf /opt/ghidra/support/analyzeHeadless /usr/local/bin/analyzeHeadless \
+    && rm -rf /tmp/ghidra_extract /tmp/ghidra.zip
+
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir pefile pillow pyyaml
+
+RUN set -euo pipefail \
+    && git clone --depth 1 https://github.com/spelunky-fyi/modlunky2.git /opt/modlunky2 \
+    && (/opt/venv/bin/pip install --no-cache-dir --no-build-isolation /opt/modlunky2 || true)
+
+ENV GHIDRA_INSTALL_DIR=/opt/ghidra \
+    HOME=/cache/home \
+    PATH="/opt/venv/bin:${PATH}"
+
+RUN git config --system --add safe.directory '*' \
+    && mkdir -p /cache/home /cache/build /workspace /input/spelunky2 /input/fmod \
+    && chmod -R 1777 /cache
+
+WORKDIR /workspace

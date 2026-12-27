@@ -1,0 +1,71 @@
+services:
+  dev:
+    image: spel2-recomp-dev:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.dev
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /workspace
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+      - type: bind
+        source: "${SPELUNKY2_DIR:-./.empty_input}"
+        target: /input/spelunky2
+        read_only: true
+      - type: bind
+        source: "${FMOD_SDK_DIR:-./.empty_fmod}"
+        target: /input/fmod
+        read_only: true
+      - ccache:/cache/ccache
+      - build-cache:/cache/build
+
+  ghidra:
+    image: spel2-recomp-ghidra:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ghidra
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /workspace
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+      - type: bind
+        source: "${SPELUNKY2_DIR:-./.empty_input}"
+        target: /input/spelunky2
+        read_only: true
+      - type: bind
+        source: "${FMOD_SDK_DIR:-./.empty_fmod}"
+        target: /input/fmod
+        read_only: true
+      - build-cache:/cache/build
+
+  android:
+    image: spel2-recomp-android:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.android
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    working_dir: /workspace
+    volumes:
+      - type: bind
+        source: .
+        target: /workspace
+      - type: bind
+        source: "${SPELUNKY2_DIR:-./.empty_input}"
+        target: /input/spelunky2
+        read_only: true
+      - type: bind
+        source: "${FMOD_SDK_DIR:-./.empty_fmod}"
+        target: /input/fmod
+        read_only: true
+      - ccache:/cache/ccache
+      - gradle-cache:/cache/gradle
+      - build-cache:/cache/build
+
+volumes:
+  ccache:
+  gradle-cache:
+  build-cache:

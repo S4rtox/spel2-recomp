@@ -1,0 +1,3 @@
+# Lifter manifest — functions bound to native HLE instead of lifted.
+# Clean-room policy: addresses, module names, and labels only (no game bytes).
+# Populated starting in M1/M3.
