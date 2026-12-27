@@ -104,6 +104,7 @@ using FnBusSetVolume = int (*)(void*, float);
 using FnCoreGetAdvSettings = int (*)(void*, void*);
 using FnCoreSetAdvSettings = int (*)(void*, void*);
 using FnCoreSetSoftwareFormat = int (*)(void*, int, int, int);
+using FnCoreSetOutput = int (*)(void*, int);
 
 struct FmodApi {
   bool init_attempted = false;
@@ -132,6 +133,7 @@ struct FmodApi {
   FnCoreGetAdvSettings core_get_adv = nullptr;
   FnCoreSetAdvSettings core_set_adv = nullptr;
   FnCoreSetSoftwareFormat core_set_sw_fmt = nullptr;
+  FnCoreSetOutput core_set_output = nullptr;
 };
 
 std::mutex g_mu;
@@ -139,6 +141,8 @@ FmodApi g_api;
 std::unordered_map<gaddr, void*> g_guest_to_native;
 std::unordered_map<void*, gaddr> g_native_to_guest;
 std::unordered_map<gaddr, std::string> g_bus_paths;
+std::unordered_map<gaddr, float> g_bus_last_vol;
+std::unordered_map<gaddr, bool> g_bus_last_mute;
 bool g_force_audio = false;
 
 template <typename T>
@@ -194,6 +198,7 @@ bool TryLoadPair(const std::filesystem::path& core_path,
   ok &= LoadSym(lc, "FMOD_System_GetAdvancedSettings", &g_api.core_get_adv);
   ok &= LoadSym(lc, "FMOD_System_SetAdvancedSettings", &g_api.core_set_adv);
   ok &= LoadSym(lc, "FMOD_System_SetSoftwareFormat", &g_api.core_set_sw_fmt);
+  ok &= LoadSym(lc, "FMOD_System_SetOutput", &g_api.core_set_output);
   if (!ok) {
     dlclose(ls);
     dlclose(lc);
@@ -227,6 +232,10 @@ void EnsureLoadedLocked() {
                         "/input/fmod/lib/x86_64/libfmodstudio.so"});
   candidates.push_back({"/input/fmod/libfmod.so",
                         "/input/fmod/libfmodstudio.so"});
+  candidates.push_back({"build/fmod_linux/api/core/lib/x86_64/libfmod.so",
+                        "build/fmod_linux/api/studio/lib/x86_64/libfmodstudio.so"});
+  candidates.push_back({"/workspace/build/fmod_linux/api/core/lib/x86_64/libfmod.so",
+                        "/workspace/build/fmod_linux/api/studio/lib/x86_64/libfmodstudio.so"});
 
   for (const auto& [core_p, studio_p] : candidates) {
     if (TryLoadPair(core_p, studio_p)) {
@@ -285,6 +294,19 @@ HLE_NAMED_X(kStudioDll,
   }
   void* sys = nullptr;
   int r = g_api.studio_create(&sys, ver);
+  if (r == 25 /* FMOD_ERR_HEADER_MISMATCH */) {
+    for (uint32_t patch = 0; patch <= 255; ++patch) {
+      uint32_t try_ver = (ver & 0xFFFFFF00u) | patch;
+      if (try_ver == ver) continue;
+      if (g_api.studio_create(&sys, try_ver) == 0) {
+        std::fprintf(stderr,
+                     "[fmod] matched loaded SDK headerVersion 0x%08X (guest requested 0x%08X)\n",
+                     try_ver, ver);
+        r = 0;
+        break;
+      }
+    }
+  }
   Wr64(out, r == 0 ? WrapHandleLocked(sys) : 0);
   return uint32_t(r);
 }
@@ -298,8 +320,26 @@ HLE_NAMED_X(kStudioDll,
   void* sys = UnwrapHandleLocked(Arg(c, 0));
   if (!sys) return kFmodErrNotReady;
   void* extra = Arg(c, 4) ? GPtr(Arg(c, 4)) : nullptr;
-  return uint32_t(g_api.studio_init(sys, int(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                                    uint32_t(Arg(c, 3)), extra));
+  const char* drv = std::getenv("SDL_AUDIODRIVER");
+  if (drv && std::strcmp(drv, "dummy") == 0) {
+    void* core = nullptr;
+    if (g_api.studio_get_core(sys, &core) == 0 && core) {
+      g_api.core_set_output(core, 1 /* FMOD_OUTPUTTYPE_NOSOUND */);
+      std::fprintf(stderr, "[fmod] SDL_AUDIODRIVER=dummy; using FMOD_OUTPUTTYPE_NOSOUND\n");
+    }
+  }
+  int r = g_api.studio_init(sys, int(Arg(c, 1)), uint32_t(Arg(c, 2)),
+                            uint32_t(Arg(c, 3)), extra);
+  if (r == 50 /* FMOD_ERR_OUTPUT_FORMAT */ || r == 51 /* FMOD_ERR_OUTPUT_INIT */) {
+    WarnF("[fmod] Studio::System::initialize returned %d; falling back to FMOD_OUTPUTTYPE_NOSOUND\n", r);
+    void* core = nullptr;
+    if (g_api.studio_get_core(sys, &core) == 0 && core) {
+      g_api.core_set_output(core, 1 /* FMOD_OUTPUTTYPE_NOSOUND */);
+      r = g_api.studio_init(sys, int(Arg(c, 1)), uint32_t(Arg(c, 2)),
+                            uint32_t(Arg(c, 3)), extra);
+    }
+  }
+  return uint32_t(r);
 }
 
 // FMOD::Studio::System::getCoreSystem(FMOD::System** system) const
@@ -552,11 +592,16 @@ HLE_NAMED_X(kStudioDll,
   const gaddr tok = Arg(c, 0);
   bool mute = (Arg(c, 1) & 0xFF) != 0;
   std::lock_guard<std::mutex> l(g_mu);
+  auto it = g_bus_paths.find(tok);
+  const char* name = (it != g_bus_paths.end()) ? it->second.c_str() : "?";
   if (g_force_audio && mute) {
-    auto it = g_bus_paths.find(tok);
-    std::fprintf(stderr, "[fmod] SPEL2_FORCE_AUDIO: overriding mute on bus '%s'\n",
-                 it != g_bus_paths.end() ? it->second.c_str() : "?");
+    std::fprintf(stderr, "[fmod] SPEL2_FORCE_AUDIO: overriding mute on bus '%s'\n", name);
     mute = false;
+  }
+  auto mit = g_bus_last_mute.find(tok);
+  if (mit == g_bus_last_mute.end() || mit->second != mute) {
+    g_bus_last_mute[tok] = mute;
+    std::fprintf(stderr, "[fmod] bus '%s' setMute(%s)\n", name, mute ? "true" : "false");
   }
   if (!g_api.loaded) return kFmodOk;
   void* bus = UnwrapHandleLocked(tok);
@@ -576,8 +621,11 @@ HLE_NAMED_X(kStudioDll,
     std::fprintf(stderr, "[fmod] SPEL2_FORCE_AUDIO: overriding 0.0 volume on bus '%s' -> 1.0\n",
                  name);
     vol = 1.0f;
-  } else {
-    RECOMP_TRACE("[fmod] bus '%s' volume=%.3f\n", name, vol);
+  }
+  auto vit = g_bus_last_vol.find(tok);
+  if (vit == g_bus_last_vol.end() || vit->second != vol) {
+    g_bus_last_vol[tok] = vol;
+    std::fprintf(stderr, "[fmod] bus '%s' setVolume(%.3f)\n", name, vol);
   }
   if (!g_api.loaded) return kFmodOk;
   void* bus = UnwrapHandleLocked(tok);
