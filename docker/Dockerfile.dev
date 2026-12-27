@@ -22,6 +22,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
         libsdl3-dev \
         libdxvk-native-dev \
+        libvkd3d-dev \
+        vkd3d-compiler \
         glslang-dev \
         glslang-tools \
         spirv-cross \
