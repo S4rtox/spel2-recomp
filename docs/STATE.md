@@ -1,14 +1,14 @@
 # Current State
-- **Milestone:** M3 (Headless Boot & OS/Memory/Stub HLE) — IN PROGRESS
+- **Milestone:** M3 (Headless Boot & OS/Memory/Stub HLE) — COMPLETE
 - **Branch:** main
-- **Last Checkpoint Tag:** `checkpoint/m2-icalls-captured`
-- **Last Smoke Result:** PASS (`build/dev/spel2_recomp` 33 MiB x86-64 ELF compiled & linked from 94 lifted files / 11,237 funcs; `ldd` resolved; 56/56 SwARc CTests in 90.26s)
+- **Last Checkpoint Tag:** `checkpoint/m3-boots-to-d3d11`
+- **Last Smoke Result:** PASS (`build/dev/spel2_recomp` boots headlessly to `[UNIMPL] d3d11.dll!D3D11CreateDevice` at `0x162CE1EE0`; `ldd` resolved; 56/56 SwARc CTests in 89.74s)
 - **Last Verified Command:** `./scripts/dk dev ./scripts/smoke.sh`
 
 ## Active Queue (Next 1–3 Tasks)
-1. M3: Support `Spel2.exe`'s 2 static TLS callbacks (`0x162d07710`, `0x162d07778`) in SwARc (`patches/swarc/0003-win32-static-tls-callbacks.patch`)
-2. M3: Add `src/hle/memory_39bit.{h,cpp}`, `src/hle/win32_fs.cpp` (`CreateFileA`/`CreateFileMappingA` self-reads), and x64 file mapping patch (`0004`)
-3. M3: Iteratively resolve `[UNIMPL] <dll>!<func>` traps (Win32/UCRT/`MSVCP140`, `steam_stub`, `discord_stub`) until headless boot reaches `D3D11CreateDevice`
+1. M4: Wire `src/hle/gfx/d3d11_dxvk.cpp` to `libdxvk-native` (`DXVK_WSI_DRIVER=SDL3`) + `user32` HLE64 window creation
+2. M4: Wire `src/hle/fmod_bridge.cpp` (dynamic FMOD SDK) and verify startup mixer bus volumes against `local.cfg`
+3. M4: Wire `src/hle/input_sdl3.cpp` (SDL3 controller/keyboard -> XInput/RawInput + `single_pad` duplicate-player guard) and capture RenderDoc gameplay frame
 
 ## Settled Facts (Do Not Re-Investigate)
 - Target binary: 64-bit Windows Steam `Spel2.exe` (DRM-free; 585,350,144 bytes; SHA-256 `15a31692700c3c9471d21a0c4cc5ddf74ff2aac965d7c6fff92ff75fe9636e54`; image base `0x140000000`, entry RVA `0x22d08784`)
@@ -18,7 +18,8 @@
 - Asset & shader formats: **Zero BCn/DXT textures** (all 196 DDS are uncompressed 32bpp BGRA/RGBA [182] or 8bpp luminance [14] — no Mali BCn transcoding needed); single `shaders.hlsl` (64,353 bytes, 1,596 lines, 2 cbuffers, 10 textures, 8 samplers) compiled at runtime via `D3DCompile`
 - Static lib candidates for optional `native` host replacement: `zstd` (`0xFD2FB528`), `xxHash64` (`0x9E3779B185EBCA87`), `ChaCha`/NASAM (`0x9E6C63D0676A9A99`), `CRC32` (`0xEDB88320`)
 - Lifter opcodes: only 6 real unimplemented instructions (`4x vpermq`, `2x vpshufd` at `0x162D07B9C` AVX2 routine; remaining 242 undecodable + privileged opcodes are in weak-only data-as-code entries)
-- First runtime trap (M2 diagnostic probe): `FATAL: Spel2.exe has TLS callbacks: not supported` (callbacks at `0x162d07710`, `0x162d07778`; table at `0x162d8f348`)
-- SwARc patches: `0001-lifter-manifest-text-lo.patch` (`text_lo` manifest directive), `0002-runtime-dispatch-trim-and-unimpl.patch` (trims `Dispatch` table `r.lo` to first lifted VA avoiding ~4.67 GiB allocation; emits `[UNIMPL] <dll>!<func>`)
+- Observed boot order (M3): static TLS callbacks (`0x162d07710`, `0x162d07778`) → CRT `_initterm` → `WinMain` (`0x162CE02CA`) → `_set_se_translator` → `msvcp140` filebuf/locale (`std::locale::_Ptr` at `+0x08`) → `steam_api64` (AppID `418530`, `SteamUser021`, `SteamFriends017`, `STEAMAPPS_INTERFACE_VERSION008`, `STEAMUSERSTATS_INTERFACE_VERSION012`) → `ntdll!wine_get_version` probe → `dxgi!CreateDXGIFactory` (`EnumAdapters`/`GetDesc`) → `d3d11!D3D11CreateDevice` (`0x162CE1EE0`)
+- M3 HLE modules (`src/hle/`): `memory_39bit.{h,cpp}`, `win32_fs.cpp`, `win32_gaps.cpp`, `ucrt_gaps.cpp`, `vcruntime_gaps.cpp`, `msvcp140_gaps.cpp`, `steam_stub.cpp`, `discord_stub.cpp`, `dxgi_stub.cpp`
+- SwARc patches (`patches/swarc/`): `0001` (`text_lo`), `0002` (trim `Dispatch` table `r.lo` + `[UNIMPL]`), `0003` (static TLS callbacks), `0004` (`virtual_alloc_hint` + x64 file mapping), `0005` (10 `kernel32` HLE64 promotions), `0006` (`ucrt_stdio` filebuf helpers + `ucrt_time` `_gmtime64`/`_mktime64`)
 - Docker images: `dev` (Debian sid, Clang 23.1.8, SDL3 3.4.22, DXVK native, DXC 1.10.2611), `ghidra` (Debian trixie, Ghidra 12.2, Temurin JDK 25, `zstandard`, `/opt/modlunky2`), `android` (Debian trixie, NDK 27.2.12479018, Android 35, Gradle 8.11.1)
 - Lifter base: `JTM-rootstorm/SwARc` submodule at `third_party/SwARc` (`9170ecc1ebea55ef48a0a7b9c10882711dd3c213`); `core-math` pinned commit `74fcd1094a316164c94481f40f5c9658439bee63` fetched from `Cactus-proj/core-math` mirror
