@@ -1,0 +1,26 @@
+diff --git a/platforms/win32/src/win32/ucrt.cpp b/platforms/win32/src/win32/ucrt.cpp
+index 4b16ab2..c2ea310 100644
+--- a/platforms/win32/src/win32/ucrt.cpp
++++ b/platforms/win32/src/win32/ucrt.cpp
+@@ -519,11 +519,17 @@ HLE64("ucrtbase.dll", mbstowcs, kCdecl) {
+ 
+ // ---- utility ---------------------------------------------------------------
+ 
+-// rand: the UCRT's per-thread linear congruential generator (seed 1).
++// rand / srand: the UCRT's per-thread linear congruential generator (seed 1).
++static thread_local uint32_t t_rand_seed = 1;
++
++HLE64("ucrtbase.dll", srand, kCdecl) {
++  t_rand_seed = uint32_t(Arg(c, 0));
++  return 0;
++}
++
+ HLE64("ucrtbase.dll", rand, kCdecl) {
+-  static thread_local uint32_t seed = 1;
+-  seed = seed * 214013u + 2531011u;
+-  return (seed >> 16) & 0x7FFF;
++  t_rand_seed = t_rand_seed * 214013u + 2531011u;
++  return (t_rand_seed >> 16) & 0x7FFF;
+ }
+ 
+ // qsort(base, n, width, compare): the MSVC CRT's algorithm, so elements
