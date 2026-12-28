@@ -1,0 +1,409 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7e237d1..f4882d9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -20,7 +20,9 @@ set(RECOMP_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "")
+ # initial-exec model: the fault handler reads them, and a general-dynamic
+ # access can allocate. --no-undefined holds Linux to what macOS requires
+ # of a dylib: everything it uses comes from the libraries it links.
+-add_compile_options(-ftls-model=initial-exec)
++if(NOT ANDROID)
++  add_compile_options(-ftls-model=initial-exec)
++endif()
+ if(NOT APPLE)
+   string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,--no-undefined")
+ endif()
+@@ -104,6 +106,11 @@ set(RECOMP_UI OFF)
+ if(RECOMP_PLATFORM_ORBIS)
+   set(RECOMP_UI ON)
+ endif()
++set(_recomp_rt_only_default OFF)
++if(ANDROID)
++  set(_recomp_rt_only_default ON)
++endif()
++option(RECOMP_RUNTIME_ONLY "Build runtime libraries only (skip lifter, tools, and tests)" ${_recomp_rt_only_default})
+ if(RECOMP_HOST)
+   include(cmake/host.cmake)
+ endif()
+@@ -262,7 +269,9 @@ target_compile_options(recomp_x87 PRIVATE -O2 -fno-stack-protector
+ # Lifter (build-time tool): x86 machine code -> C++. It reads no
+ # executable format itself: each platform adds the reader of its own
+ # (ImageReader, tools/lifter_x86/program.h).
+-add_subdirectory(tools/lifter_x86)
++if(NOT RECOMP_RUNTIME_ONLY)
++  add_subdirectory(tools/lifter_x86)
++endif()
+ 
+ # The runtime of every x86 guest: dispatch and the fault handler, the
+ # process and its threads, calls between the host and lifted code, the
+@@ -381,7 +390,9 @@ function(recomp_add_lift_tests)
+   set_tests_properties(lift_sse PROPERTIES TIMEOUT 900)
+ endfunction()
+ 
+-add_subdirectory(tests/x86)
++if(NOT RECOMP_RUNTIME_ONLY)
++  add_subdirectory(tests/x86)
++endif()
+ if(RECOMP_PLATFORM_WIN32)
+   add_subdirectory(platforms/win32)
+ endif()
+@@ -390,7 +401,9 @@ if(RECOMP_PLATFORM_ORBIS)
+ endif()
+ 
+ # --- base tests and tools --------------------------------------------------
+-add_subdirectory(tests)
++if(NOT RECOMP_RUNTIME_ONLY)
++  add_subdirectory(tests)
++endif()
+ # Dev tool: renders the EAX capture cases with recomp_audio (eax_render).
+ if(PROJECT_IS_TOP_LEVEL AND FFMPEG_FOUND)
+   add_subdirectory(tools/eax_capture)
+diff --git a/cmake/host.cmake b/cmake/host.cmake
+index e30b55d..c66965b 100644
+--- a/cmake/host.cmake
++++ b/cmake/host.cmake
+@@ -6,6 +6,21 @@ include(FetchContent)
+ find_package(SDL3 3.4 REQUIRED CONFIG)  # SDL_GPUVulkanOptions
+ find_package(Threads REQUIRED)
+ find_package(PkgConfig REQUIRED)
++
++# Logging and dev switches (runtime/log.h, runtime/env.h).
++add_library(recomp_log SHARED src/runtime/log.cpp src/runtime/env.cpp)
++target_include_directories(recomp_log PUBLIC src)
++target_compile_features(recomp_log PUBLIC cxx_std_20)
++
++if(RECOMP_RUNTIME_ONLY)
++  # Minimal host gfx library for Android/runtime-only builds where the game
++  # renders directly through dxvk-native rather than SwARc's SDL_GPU device.
++  add_library(recomp_gfx SHARED src/runtime/gfx/minimal_stub.cpp)
++  target_include_directories(recomp_gfx PUBLIC src)
++  target_compile_features(recomp_gfx PUBLIC cxx_std_20)
++  target_link_libraries(recomp_gfx PUBLIC SDL3::SDL3 PRIVATE recomp_log)
++  return()
++endif()
+ # ffmpeg (LGPL, linked dynamically): MP3 for Miles streams, Bink and
+ # console movies.
+ pkg_check_modules(FFMPEG IMPORTED_TARGET
+@@ -24,11 +39,6 @@ set(RECOMP_LLVM_ROOT "${_llvm_default}" CACHE PATH
+ # game project sets the default; recomp_d3d7 exists only when it is set.
+ set(DXVK_NATIVE_DIR "" CACHE PATH "dxvk-native install prefix")
+ 
+-# Logging and dev switches (runtime/log.h, runtime/env.h).
+-add_library(recomp_log SHARED src/runtime/log.cpp src/runtime/env.cpp)
+-target_include_directories(recomp_log PUBLIC src)
+-target_compile_features(recomp_log PUBLIC cxx_std_20)
+-
+ # HLSL (D3DX 9's dialect) to GLSL (runtime/hlsl/hlsl.h); no HLE in it,
+ # also used by the recomp_hlslc dev tool.
+ add_library(recomp_hlsl SHARED
+diff --git a/platforms/win32/CMakeLists.txt b/platforms/win32/CMakeLists.txt
+index c8e55e3..316d0ea 100644
+--- a/platforms/win32/CMakeLists.txt
++++ b/platforms/win32/CMakeLists.txt
+@@ -12,9 +12,11 @@ target_include_directories(recomp_pe PUBLIC src)
+ target_link_libraries(recomp_pe PUBLIC recomp_base)
+ 
+ # recomp_lift reads PE images.
+-target_sources(recomp_lift PRIVATE lifter/pe_reader.cpp)
+-target_include_directories(recomp_lift PRIVATE ${RECOMP_ROOT}/tools/lifter_x86)
+-target_link_libraries(recomp_lift PRIVATE recomp_pe)
++if(TARGET recomp_lift)
++  target_sources(recomp_lift PRIVATE lifter/pe_reader.cpp)
++  target_include_directories(recomp_lift PRIVATE ${RECOMP_ROOT}/tools/lifter_x86)
++  target_link_libraries(recomp_lift PRIVATE recomp_pe)
++endif()
+ 
+ # The Win32 process (PE image, PEB, TEBs, TLS, SEH) and the core of the
+ # Win32 HLE: kernel32, user32, gdi32, advapi32, winmm, ws2_32, shell and
+@@ -63,6 +65,7 @@ endif()
+ 
+ 
+ 
++if(NOT RECOMP_RUNTIME_ONLY)
+ # DirectDraw 7 / Direct3D 7 over gfx::Device.
+ add_library(recomp_d3d7 SHARED
+   src/win32/ddraw.cpp
+@@ -95,7 +98,8 @@ add_library(recomp_opengl SHARED
+   src/win32/opengl32.cpp)
+ target_link_libraries(recomp_opengl PUBLIC recomp_win32 recomp_gfx)
+ 
+-# dbghelp (UnDecorateSymbolName) on LLVM's Microsoft demangler.
++endif() # NOT RECOMP_RUNTIME_ONLY
++
+ # The x64 C and C++ runtime DLLs (UCRT, VCRUNTIME140, MSVCP140): x64 guests
+ # import them, 32-bit ones link their CRT statically.
+ add_library(recomp_ucrt SHARED src/win32/ucrt.cpp
+@@ -104,6 +108,9 @@ add_library(recomp_ucrt SHARED src/win32/ucrt.cpp
+             src/win32/msvcp140.cpp)
+ target_link_libraries(recomp_ucrt PUBLIC recomp_win32 PRIVATE coremath)
+ 
++if(NOT RECOMP_RUNTIME_ONLY)
++# dbghelp (UnDecorateSymbolName) on LLVM's Microsoft demangler.
++
+ # Statically linked MSVC CRTs (32-bit guests): native functions a
+ # program's manifest binds to its own copies with `native <va>
+ # msvc_crt::<name>` (src/win32/msvc_crt*.cpp, docs/msvc_crt.md). Static:
+@@ -300,3 +307,4 @@ function(recomp_add_fast2d_test)
+ endfunction()
+ 
+ add_subdirectory(tests)
++endif() # NOT RECOMP_RUNTIME_ONLY
+diff --git a/src/runtime/platform.cpp b/src/runtime/platform.cpp
+index 9e138ab..1144242 100644
+--- a/src/runtime/platform.cpp
++++ b/src/runtime/platform.cpp
+@@ -15,7 +15,9 @@
+ #include <string.h>
+ #include <signal.h>
+ #include <time.h>
++#if !defined(__ANDROID__)
+ #include <ucontext.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ #include <mach/mach.h>
+@@ -23,11 +25,42 @@
+ #include <mach/thread_policy.h>
+ #include <pthread.h>
+ #else
++#include <pthread.h>
+ #include <sys/prctl.h>
++#include <sys/ucontext.h>
+ #endif
+ 
+ namespace recomp::platform {
+ 
++#if defined(__ANDROID__)
++namespace {
++struct ThreadStackRun {
++  void (*fn)();
++};
++void* ThreadStackEntry(void* arg) {
++  auto* r = static_cast<ThreadStackRun*>(arg);
++  r->fn();
++  return nullptr;
++}
++}  // namespace
++
++void RunOnStack(void* /*stack*/, size_t size, void (*fn)()) {
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, size);
++  ThreadStackRun run{fn};
++  pthread_t th{};
++  if (pthread_create(&th, &attr, ThreadStackEntry, &run) != 0) abort();
++  pthread_attr_destroy(&attr);
++  pthread_join(th, nullptr);
++}
++
++struct Coroutine {};
++Coroutine* NewCoroutine(void*, size_t, void (*)(void*), void*) { abort(); }
++Coroutine* ThreadCoroutine() { abort(); }
++void SwitchCoroutine(Coroutine*, Coroutine*) { abort(); }
++void FreeCoroutine(Coroutine*) { abort(); }
++#else
+ namespace {
+ ucontext_t g_caller_ctx, g_stack_ctx;
+ }
+@@ -85,6 +118,7 @@ void SwitchCoroutine(Coroutine* from, Coroutine* to) {
+ 
+ void FreeCoroutine(Coroutine* c) { delete c; }
+ #pragma clang diagnostic pop
++#endif
+ 
+ FaultContext ReadFaultContext(const void* uc) {
+   FaultContext f;
+diff --git a/src/x86/dispatch.cpp b/src/x86/dispatch.cpp
+index 338a423..54149d0 100644
+--- a/src/x86/dispatch.cpp
++++ b/src/x86/dispatch.cpp
+@@ -6,7 +6,9 @@
+ // addresses. Anything else is fatal: there is no interpreter fallback
+ // (CLAUDE.md).
+ 
++#if !defined(__ANDROID__)
+ #include <execinfo.h>
++#endif
+ #include <pthread.h>
+ #include <sys/mman.h>
+ #include <signal.h>
+@@ -155,11 +157,16 @@ namespace {
+       std::fprintf(stderr, "  guest thread %04X\n", t->tid);
+       DumpGuestState(t->ctx);
+     }
++#if !defined(__ANDROID__)
+     std::fprintf(stderr, "  host backtrace:\n");
+     std::fflush(stderr);
+     void* frames[64];
+     int nf = backtrace(frames, 64);
+     backtrace_symbols_fd(frames, nf, 2);
++#else
++    std::fprintf(stderr, "  host backtrace: (unavailable on Android Bionic)\n");
++    std::fflush(stderr);
++#endif
+   };
+   report();
+   // Before StartProcess (a fatal at library load) there is no data
+@@ -291,6 +298,7 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+   (void)!write(2, buf, size_t(n));
+   // A call through a null pointer leaves pc 0: the caller (the return
+   // address in [sp] or the link register) still shows where it was.
++#if !defined(__ANDROID__)
+   if (fc.caller) {
+     void* caller = reinterpret_cast<void*>(fc.caller);
+     backtrace_symbols_fd(&caller, 1, 2);
+@@ -298,6 +306,11 @@ void FaultHandler(int sig, siginfo_t* si, void* uc) {
+   void* frames[48];
+   int nf = backtrace(frames, 48);
+   backtrace_symbols_fd(frames, nf, 2);
++#else
++  n = std::snprintf(buf, sizeof buf, "  caller=%p (backtrace unavailable on Android)\n",
++                    reinterpret_cast<void*>(fc.caller));
++  (void)!write(2, buf, size_t(n));
++#endif
+   _exit(4);
+ }
+ }  // namespace
+diff --git a/src/x86/watchdog.cpp b/src/x86/watchdog.cpp
+index 96d730a..2864e91 100644
+--- a/src/x86/watchdog.cpp
++++ b/src/x86/watchdog.cpp
+@@ -1,7 +1,9 @@
+ #include "x86/watchdog.h"
+ 
+ #include <errno.h>
++#if !defined(__ANDROID__)
+ #include <execinfo.h>
++#endif
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -100,9 +102,13 @@ void OnDumpSignal(int) {
+                     n, (unsigned long long)t_wd_hle_ret);
+       WriteAll(fd, buf);
+     }
++#if !defined(__ANDROID__)
+     void* frames[512];
+     int n = backtrace(frames, 512);
+     backtrace_symbols_fd(frames, n, fd);
++#else
++    WriteAll(fd, "(host backtrace unavailable on Android Bionic)\n");
++#endif
+     g_dump_state.store(kDone);
+   }
+   errno = saved_errno;
+@@ -193,10 +199,12 @@ void WatchdogMain() {
+ }  // namespace
+ 
+ void StartWatchdog() {
++#if !defined(__ANDROID__)
+   // backtrace() loads libgcc on first use, which must not happen inside
+   // the signal handler.
+   void* f[2];
+   backtrace(f, 2);
++#endif
+   struct sigaction sa{};
+   sa.sa_handler = OnDumpSignal;
+   sa.sa_flags = SA_RESTART;
+diff --git a/platforms/win32/src/win32/user32_window.h b/platforms/win32/src/win32/user32_window.h
+index d12f8d2..c81eb85 100644
+--- a/platforms/win32/src/win32/user32_window.h
++++ b/platforms/win32/src/win32/user32_window.h
+@@ -22,6 +22,10 @@ uint32_t WindowForDc(uint32_t hdc);
+ // events belong to).
+ bool OnMainThread();
+ 
++// Marks the calling thread as the guest's main thread (needed on Android
++// where SDL_main runs on a thread created after static initialization).
++void SetMainThreadToCurrent();
++
+ // Ensures SDL video is initialised (main thread only).
+ void EnsureSdlVideo();
+ 
+diff --git a/platforms/win32/src/win32/user32_window.cpp b/platforms/win32/src/win32/user32_window.cpp
+index a579994..33c5a60 100644
+--- a/platforms/win32/src/win32/user32_window.cpp
++++ b/platforms/win32/src/win32/user32_window.cpp
+@@ -861,6 +861,8 @@ void UpdateFullscreenAll() {
+ 
+ bool OnMainThread() { return std::this_thread::get_id() == g_main_thread_id; }
+ 
++void SetMainThreadToCurrent() { g_main_thread_id = std::this_thread::get_id(); }
++
+ void EnsureSdlVideo() {
+   if (g_sdl_up) return;
+   if (!OnMainThread()) FatalF("SDL video requested off the main thread");
+diff --git a/platforms/win32/src/win32/process.cpp b/platforms/win32/src/win32/process.cpp
+index 6019b4a..391d230 100644
+--- a/platforms/win32/src/win32/process.cpp
++++ b/platforms/win32/src/win32/process.cpp
+@@ -274,6 +274,7 @@ int RunProcess(const win32::GameConfig& game, const std::string& exe_path,
+   Thread* main = CreateGuestThread(w.img.stack_reserve);
+   RegisterMainThread(main);
+   return int(RunMainThread(main, [&](Ctx& c) {
++    SetMainThreadToCurrent();
+     RunTlsCallbacks(c, w.img, kDllProcessAttach);
+     return CallGuest(c, w.img.entry, {});
+   }));
+diff --git a/src/runtime/gfx/minimal_stub.cpp b/src/runtime/gfx/minimal_stub.cpp
+new file mode 100644
+index 0000000..a4ef897
+--- /dev/null
++++ b/src/runtime/gfx/minimal_stub.cpp
+@@ -0,0 +1,56 @@
++// Minimal recomp_gfx implementation for runtime-only builds (e.g. Android
++// using dxvk-native directly). Provides only the layout/window helpers
++// referenced by recomp_x86 (present.cpp) and recomp_win32 (user32_window.cpp).
++
++#include "runtime/gfx/device.h"
++#include "runtime/gfx/present.h"
++#include "runtime/log.h"
++
++#include <SDL3/SDL.h>
++
++#include <cstdint>
++#include <memory>
++#include <mutex>
++
++namespace recomp::gfx {
++
++namespace {
++std::mutex g_present_mu;
++Presentation g_present{};
++}  // namespace
++
++Rect FitRect(int src_w, int src_h, int dst_w, int dst_h) {
++  if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return {0, 0, dst_w, dst_h};
++  int64_t w = dst_w, h = dst_h;
++  if (int64_t(dst_w) * src_h > int64_t(dst_h) * src_w)
++    w = (int64_t(dst_h) * src_w + src_h / 2) / src_h;
++  else
++    h = (int64_t(dst_w) * src_h + src_w / 2) / src_w;
++  const int x = int(dst_w - w) / 2, y = int(dst_h - h) / 2;
++  return {x, y, x + int(w), y + int(h)};
++}
++
++void NotePresentation(const Presentation& p) {
++  std::lock_guard<std::mutex> l(g_present_mu);
++  g_present = p;
++}
++
++Presentation LastPresentation() {
++  std::lock_guard<std::mutex> l(g_present_mu);
++  return g_present;
++}
++
++Backend ChosenBackend() { return Backend::Gpu; }
++
++uint64_t ChosenWindowFlags() { return SDL_WINDOW_VULKAN; }
++
++void PresentWithDevAids(Device&, int, int) {
++  FatalF("recomp_gfx minimal build does not support PresentWithDevAids");
++}
++
++std::unique_ptr<Device> CreateChosenDevice(SDL_Window*) {
++  FatalF("recomp_gfx minimal build does not support CreateChosenDevice");
++  return nullptr;
++}
++
++}  // namespace recomp::gfx
