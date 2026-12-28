@@ -156,23 +156,7 @@ bool LoadSym(void* lib, const char* name, T* out) {
   return true;
 }
 
-bool TryLoadPair(const std::filesystem::path& core_path,
-                 const std::filesystem::path& studio_path) {
-  if (!std::filesystem::is_regular_file(core_path) ||
-      !std::filesystem::is_regular_file(studio_path)) {
-    return false;
-  }
-  void* lc = dlopen(core_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-  if (!lc) {
-    WarnF("[fmod] dlopen(%s) failed: %s\n", core_path.c_str(), dlerror());
-    return false;
-  }
-  void* ls = dlopen(studio_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-  if (!ls) {
-    WarnF("[fmod] dlopen(%s) failed: %s\n", studio_path.c_str(), dlerror());
-    dlclose(lc);
-    return false;
-  }
+bool LoadFmodSymbols(void* lc, void* ls) {
   g_api.lib_core = lc;
   g_api.lib_studio = ls;
   bool ok = true;
@@ -205,6 +189,46 @@ bool TryLoadPair(const std::filesystem::path& core_path,
     g_api.lib_core = g_api.lib_studio = nullptr;
     return false;
   }
+  return true;
+}
+
+#ifdef __ANDROID__
+bool TryLoadByName(const char* core_name, const char* studio_name) {
+  void* lc = dlopen(core_name, RTLD_NOW | RTLD_GLOBAL);
+  if (!lc) {
+    WarnF("[fmod] dlopen(%s) failed: %s\n", core_name, dlerror());
+    return false;
+  }
+  void* ls = dlopen(studio_name, RTLD_NOW | RTLD_GLOBAL);
+  if (!ls) {
+    WarnF("[fmod] dlopen(%s) failed: %s\n", studio_name, dlerror());
+    dlclose(lc);
+    return false;
+  }
+  if (!LoadFmodSymbols(lc, ls)) return false;
+  std::fprintf(stderr, "[fmod] loaded dynamic FMOD Studio (Android linker)\n");
+  return true;
+}
+#endif
+
+bool TryLoadPair(const std::filesystem::path& core_path,
+                 const std::filesystem::path& studio_path) {
+  if (!std::filesystem::is_regular_file(core_path) ||
+      !std::filesystem::is_regular_file(studio_path)) {
+    return false;
+  }
+  void* lc = dlopen(core_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  if (!lc) {
+    WarnF("[fmod] dlopen(%s) failed: %s\n", core_path.c_str(), dlerror());
+    return false;
+  }
+  void* ls = dlopen(studio_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+  if (!ls) {
+    WarnF("[fmod] dlopen(%s) failed: %s\n", studio_path.c_str(), dlerror());
+    dlclose(lc);
+    return false;
+  }
+  if (!LoadFmodSymbols(lc, ls)) return false;
   std::fprintf(stderr, "[fmod] loaded dynamic FMOD Studio from %s\n",
                studio_path.parent_path().c_str());
   return true;
@@ -216,6 +240,13 @@ void EnsureLoadedLocked() {
   if (const char* fa = std::getenv("SPEL2_FORCE_AUDIO")) {
     g_force_audio = std::strcmp(fa, "0") != 0;
   }
+
+#ifdef __ANDROID__
+  if (TryLoadByName("libfmod.so", "libfmodstudio.so")) {
+    g_api.loaded = true;
+    return;
+  }
+#endif
 
   std::vector<std::pair<std::filesystem::path, std::filesystem::path>> candidates;
   if (const char* dir = std::getenv("FMOD_LIB_DIR"); dir && *dir) {

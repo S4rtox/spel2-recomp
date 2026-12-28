@@ -8,6 +8,9 @@ enable_testing()
 option(SPEL2_FAST_FP "Use native IEEE-754 hardware FP fast path for lifted SSE code" ON)
 option(SPEL2_THIN_LTO "Build spel2_lifted and spel2_recomp with ThinLTO (-flto=thin) and -O3" ON)
 option(SPEL2_DISABLE_RUNTIME_D3DCOMPILER "Disable runtime libvkd3d-shader fallback (require precompiled DXBC cache)" OFF)
+if(ANDROID)
+  set(SPEL2_DISABLE_RUNTIME_D3DCOMPILER ON CACHE BOOL "" FORCE)
+endif()
 
 set(SWARC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/swarc_src" CACHE PATH "Patched SwARc source directory")
 add_subdirectory("${SWARC_DIR}" swarc)
@@ -31,14 +34,8 @@ if(TARGET spel2_lifted)
   if(SPEL2_FAST_FP)
     target_compile_definitions(spel2_lifted PRIVATE RECOMP_FAST_FP=1)
   endif()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(DXVK_D3D11 REQUIRED IMPORTED_TARGET dxvk-d3d11)
-  pkg_check_modules(DXVK_DXGI REQUIRED IMPORTED_TARGET dxvk-dxgi)
-  if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
-    pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
-  endif()
 
-  add_executable(spel2_recomp
+  set(SPEL2_RUNTIME_SOURCES
     src/main.cpp
     src/hle/memory_39bit.cpp
     src/hle/win32_fs.cpp
@@ -55,31 +52,78 @@ if(TARGET spel2_lifted)
     src/shaders/dxbc_cache.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
-  target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-  target_compile_features(spel2_recomp PRIVATE cxx_std_20)
-  if(SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
-    target_compile_definitions(spel2_recomp PRIVATE SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1)
-  endif()
-  if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    find_program(SPEL2_LLD ld.lld)
-    if(SPEL2_LLD)
-      target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
-      target_compile_options(spel2_recomp PRIVATE -O3 -flto=thin)
-      target_link_options(spel2_recomp PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
+
+  if(ANDROID)
+    set(SPEL2_ANDROID_SYSROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/android/sysroot" CACHE PATH "Staged Android sysroot (SDL3 + dxvk-native)")
+    find_library(ANDROID_DXVK_D3D11 dxvk_d3d11 PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+    find_library(ANDROID_DXVK_DXGI dxvk_dxgi PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+
+    add_library(spel2 SHARED ${SPEL2_RUNTIME_SOURCES})
+    target_include_directories(spel2 PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src"
+      "${SPEL2_ANDROID_SYSROOT}/include"
+      "${SPEL2_ANDROID_SYSROOT}/include/dxvk"
+      "${SPEL2_ANDROID_SYSROOT}/include/dxvk/windows"
+      "${SPEL2_ANDROID_SYSROOT}/include/dxvk/directx"
+    )
+    target_compile_features(spel2 PRIVATE cxx_std_20)
+    target_compile_definitions(spel2 PRIVATE
+      SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1
+      DXVK_WSI_SDL3=1
+    )
+    if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      find_program(SPEL2_LLD ld.lld)
+      if(SPEL2_LLD)
+        target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
+        target_compile_options(spel2 PRIVATE -O3 -flto=thin)
+        target_link_options(spel2 PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
+      endif()
     endif()
-  endif()
-  target_link_libraries(spel2_recomp PRIVATE
-    recomp_win32
-    recomp_ucrt
-    recomp_dbghelp
-    PkgConfig::DXVK_D3D11
-    PkgConfig::DXVK_DXGI
-  )
-  if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
-    target_link_libraries(spel2_recomp PRIVATE PkgConfig::VKD3D_SHADER)
-  endif()
-  # Keep HLE registrar static initializers in linked shared libraries.
-  if(NOT APPLE)
-    target_link_options(spel2_recomp PRIVATE "LINKER:--no-as-needed")
+    target_link_libraries(spel2 PRIVATE
+      recomp_win32
+      recomp_ucrt
+      "${ANDROID_DXVK_D3D11}"
+      "${ANDROID_DXVK_DXGI}"
+      log
+      android
+      dl
+    )
+    target_link_options(spel2 PRIVATE "LINKER:--no-as-needed")
+  else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(DXVK_D3D11 REQUIRED IMPORTED_TARGET dxvk-d3d11)
+    pkg_check_modules(DXVK_DXGI REQUIRED IMPORTED_TARGET dxvk-dxgi)
+    if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+      pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
+    endif()
+
+    add_executable(spel2_recomp ${SPEL2_RUNTIME_SOURCES})
+    target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_features(spel2_recomp PRIVATE cxx_std_20)
+    if(SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+      target_compile_definitions(spel2_recomp PRIVATE SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1)
+    endif()
+    if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      find_program(SPEL2_LLD ld.lld)
+      if(SPEL2_LLD)
+        target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
+        target_compile_options(spel2_recomp PRIVATE -O3 -flto=thin)
+        target_link_options(spel2_recomp PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
+      endif()
+    endif()
+    target_link_libraries(spel2_recomp PRIVATE
+      recomp_win32
+      recomp_ucrt
+      recomp_dbghelp
+      PkgConfig::DXVK_D3D11
+      PkgConfig::DXVK_DXGI
+    )
+    if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+      target_link_libraries(spel2_recomp PRIVATE PkgConfig::VKD3D_SHADER)
+    endif()
+    # Keep HLE registrar static initializers in linked shared libraries.
+    if(NOT APPLE)
+      target_link_options(spel2_recomp PRIVATE "LINKER:--no-as-needed")
+    endif()
   endif()
 endif()

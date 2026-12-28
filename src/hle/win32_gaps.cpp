@@ -104,5 +104,12 @@ HLE64("kernel32.dll", VerifyVersionInfoW, 3) {
   return 1;
 }
 
+#ifdef __ANDROID__
+// Satisfy Spel2.exe's sole dbghelp.dll import without linking LLVM demangler on Android.
+HLE64("dbghelp.dll", MiniDumpWriteDump, 7) {
+  return 0;
+}
+#endif
+
 }  // namespace
 }  // namespace recomp::hle

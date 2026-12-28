@@ -4,26 +4,89 @@
 #include "win32/process.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
 
+#ifdef __ANDROID__
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <android/log.h>
+#include <unistd.h>
+
+#include <thread>
+#endif
+
 namespace {
+
+#ifdef __ANDROID__
+void StartAndroidLogRedirect() {
+  static bool started = false;
+  if (started) return;
+  started = true;
+
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
+
+  int pfd[2] = {-1, -1};
+  if (pipe(pfd) != 0) return;
+  dup2(pfd[1], STDOUT_FILENO);
+  dup2(pfd[1], STDERR_FILENO);
+  close(pfd[1]);
+
+  std::thread([fd = pfd[0]] {
+    char buf[1024];
+    std::string line;
+    for (;;) {
+      const ssize_t n = read(fd, buf, sizeof(buf));
+      if (n <= 0) break;
+      for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == '\n') {
+          __android_log_write(ANDROID_LOG_INFO, "spel2", line.c_str());
+          line.clear();
+        } else {
+          line.push_back(buf[i]);
+        }
+      }
+    }
+    if (!line.empty()) {
+      __android_log_write(ANDROID_LOG_INFO, "spel2", line.c_str());
+    }
+    close(fd);
+  }).detach();
+}
+#endif
 
 void PrintUsage(const char* argv0) {
   std::fprintf(stderr,
-               "Usage: %s [--game-dir <dir>] [--exe <path>] [--args <str>]\n"
-               "  --game-dir <dir>   Host directory containing Spel2.exe (default: /input/spelunky2)\n"
-               "  --exe <path>       Path to Spel2.exe (default: <game-dir>/Spel2.exe)\n"
-               "  --args <str>       Guest command-line arguments\n",
+               "Usage: %s [--game-dir <dir>] [--exe <path>] [--data-dir <dir>]\n"
+               "          [--dxbc-cache <path>] [--args <str>]\n"
+               "  --game-dir <dir>     Host directory containing Spel2.exe (default: /input/spelunky2)\n"
+               "  --exe <path>         Path to Spel2.exe (default: <game-dir>/Spel2.exe)\n"
+               "  --data-dir <dir>     Writable save/config directory (sets XDG_DATA_HOME)\n"
+               "  --dxbc-cache <path>  Path to precompiled DXBC shader cache (sets SPEL2_DXBC_CACHE)\n"
+               "  --args <str>         Guest command-line arguments\n",
                argv0);
 }
 
 }  // namespace
 
-int main(int argc, char** argv) {
+#ifdef __ANDROID__
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv)
+#else
+int main(int argc, char** argv)
+#endif
+{
+#ifdef __ANDROID__
+  StartAndroidLogRedirect();
+  SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
+
   std::string game_dir = "/input/spelunky2";
   std::string exe_path;
+  std::string data_dir;
+  std::string dxbc_cache;
   std::string game_args;
 
   for (int i = 1; i < argc; ++i) {
@@ -35,6 +98,10 @@ int main(int argc, char** argv) {
       game_dir = argv[++i];
     } else if (arg == "--exe" && i + 1 < argc) {
       exe_path = argv[++i];
+    } else if (arg == "--data-dir" && i + 1 < argc) {
+      data_dir = argv[++i];
+    } else if (arg == "--dxbc-cache" && i + 1 < argc) {
+      dxbc_cache = argv[++i];
     } else if (arg == "--args" && i + 1 < argc) {
       game_args = argv[++i];
     } else {
@@ -42,6 +109,13 @@ int main(int argc, char** argv) {
       PrintUsage(argv[0]);
       return 2;
     }
+  }
+
+  if (!data_dir.empty()) {
+    setenv("XDG_DATA_HOME", data_dir.c_str(), 1);
+  }
+  if (!dxbc_cache.empty()) {
+    setenv("SPEL2_DXBC_CACHE", dxbc_cache.c_str(), 1);
   }
 
   if (exe_path.empty()) {
@@ -57,7 +131,11 @@ int main(int argc, char** argv) {
   cfg.id = "spel2";
   cfg.guest_dir = "C:\\Spelunky 2";
   cfg.exe_name = "Spel2.exe";
+#ifdef __ANDROID__
+  cfg.fullscreen = recomp::win32::GameConfig::Fullscreen::Desktop;
+#else
   cfg.fullscreen = recomp::win32::GameConfig::Fullscreen::Window;
+#endif
   cfg.virtual_alloc_hint = &spel2::ClampVirtualAllocHint;
 
   return recomp::RunProcess(cfg, exe_path, game_dir, game_args);
