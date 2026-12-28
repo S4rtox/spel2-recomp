@@ -131,7 +131,6 @@ int main(int argc, char** argv)
                 "dxvk.useRawSsbo = True\n"
                 "dxgi.numBackBuffers = 3\n"
                 "dxgi.maxFrameLatency = 2\n"
-                "dxgi.syncInterval = 0\n"
                 "dxgi.tearFree = True\n"
                 "d3d11.relaxedBarriers = True\n"
                 "d3d11.ignoreGraphicsBarriers = True\n"

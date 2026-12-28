@@ -29,30 +29,62 @@ diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
 index a02df2f..7e1b4a2 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -1923,7 +1923,11 @@ namespace dxvk {
+@@ -1923,19 +1923,30 @@ namespace dxvk {
      DxvkDeviceFeatures enabled   = {};
++#ifdef __ANDROID__
++    const bool isArmMali = (adapter->deviceProperties().vendorID == 0x13B5u);
++#endif
  
      enabled.core.features.geometryShader                          = VK_TRUE;
 +#ifdef __ANDROID__
-+    enabled.core.features.robustBufferAccess                      = VK_FALSE;
++    enabled.core.features.robustBufferAccess                      = isArmMali ? VK_FALSE : supported.core.features.robustBufferAccess;
 +#else
      enabled.core.features.robustBufferAccess                      = VK_TRUE;
 +#endif
      enabled.core.features.shaderStorageImageWriteWithoutFormat    = VK_TRUE;
      enabled.core.features.depthBounds                             = supported.core.features.depthBounds;
  
-@@ -1935,7 +1939,11 @@ namespace dxvk {
+     enabled.shaderDrawParameters.shaderDrawParameters             = VK_TRUE;
+ 
+     enabled.extMemoryPriority.memoryPriority                      = supported.extMemoryPriority.memoryPriority;
+ 
+     enabled.extRobustness2.robustBufferAccess2                    = supported.extRobustness2.robustBufferAccess2;
      enabled.extRobustness2.robustImageAccess2                     = supported.extRobustness2.robustImageAccess2;
      enabled.extRobustness2.nullDescriptor                         = supported.extRobustness2.nullDescriptor;
  
 +#ifdef __ANDROID__
-+    enabled.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation  = VK_FALSE;
++    enabled.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation  = isArmMali ? VK_FALSE : supported.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation;
 +#else
      enabled.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation  = supported.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation;
 +#endif
  
      enabled.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor      = supported.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor;
      enabled.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor  = supported.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor;
+diff --git a/src/d3d11/d3d11_options.cpp b/src/d3d11/d3d11_options.cpp
+index 0000000..1111111 100644
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -17,6 +17,20 @@ namespace dxvk {
+     this->samplerAnisotropy     = config.getOption<int32_t>("d3d11.samplerAnisotropy", -1);
+     this->invariantPosition     = config.getOption<bool>("d3d11.invariantPosition", true);
+     this->floatControls         = config.getOption<bool>("d3d11.floatControls", true);
++#ifdef __ANDROID__
++    if (devInfo.core.properties.vendorID != 0x13B5u) {
++      if (this->relaxedBarriers || this->ignoreGraphicsBarriers
++       || !this->floatControls || !this->invariantPosition) {
++        Logger::info(str::format("Android non-Mali GPU (vendor 0x",
++          std::hex, devInfo.core.properties.vendorID, std::dec,
++          "): disabling Mali-specific barrier/float overrides"));
++      }
++      this->relaxedBarriers        = false;
++      this->ignoreGraphicsBarriers = false;
++      this->floatControls          = true;
++      this->invariantPosition      = true;
++    }
++#endif
+     this->disableMsaa           = config.getOption<bool>("d3d11.disableMsaa", false);
+     this->deferSurfaceCreation  = config.getOption<bool>("dxgi.deferSurfaceCreation", false);
+     this->numBackBuffers        = config.getOption<int32_t>("dxgi.numBackBuffers", 0);
 diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 index c25d837..9f6c1a3 100644
 --- a/src/d3d11/d3d11_texture.cpp
@@ -79,7 +111,7 @@ diff --git a/src/dxbc/dxbc_options.cpp b/src/dxbc/dxbc_options.cpp
 index 49da8b3..e1c9d0a 100644
 --- a/src/dxbc/dxbc_options.cpp
 +++ b/src/dxbc/dxbc_options.cpp
-@@ -27,10 +27,14 @@ namespace dxvk {
+@@ -27,15 +27,26 @@ namespace dxvk {
       && (devInfo.coreSubgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
      useDemoteToHelperInvocation
        = (devFeatures.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation);
@@ -94,6 +126,18 @@ index 49da8b3..e1c9d0a 100644
      useSdivForBufferIndex
        = adapter->matchesDriver(DxvkGpuVendor::Nvidia, VK_DRIVER_ID_NVIDIA_PROPRIETARY_KHR, 0, 0);
      
++#ifdef __ANDROID__
++    Tristate useRawSsbo = device->config().useRawSsbo;
++    if (devInfo.core.properties.vendorID != 0x13B5u && useRawSsbo == Tristate::True)
++      useRawSsbo = Tristate::Auto;
++    switch (useRawSsbo) {
++#else
+     switch (device->config().useRawSsbo) {
++#endif
+       case Tristate::Auto:  minSsboAlignment = devInfo.core.properties.limits.minStorageBufferOffsetAlignment; break;
+       case Tristate::True:  minSsboAlignment =  4u; break;
+       case Tristate::False: minSsboAlignment = ~0u; break;
+     }
 diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
 index 7f8a1e2..3c9d0b1 100644
 --- a/src/dxvk/dxvk_cmdlist.cpp
