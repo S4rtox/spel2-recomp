@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 #ifdef __ANDROID__
@@ -117,6 +118,21 @@ int main(int argc, char** argv)
     std::error_code ec;
     std::filesystem::create_directories(state_dir, ec);
     setenv("DXVK_STATE_CACHE_PATH", state_dir.c_str(), 0);
+#ifdef __ANDROID__
+    if (!std::getenv("DXVK_CONFIG_FILE")) {
+      std::filesystem::path conf_path = state_dir / "dxvk.conf";
+      std::ofstream conf(conf_path, std::ios::trunc);
+      if (conf) {
+        conf << "dxvk.numCompilerThreads = 2\n"
+                "dxgi.numBackBuffers = 3\n"
+                "dxgi.maxFrameLatency = 2\n"
+                "dxgi.maxFrameRate = 60\n";
+        conf.close();
+        setenv("DXVK_CONFIG_FILE", conf_path.c_str(), 0);
+        std::fprintf(stderr, "[android] DXVK_CONFIG_FILE=%s\n", conf_path.c_str());
+      }
+    }
+#endif
   }
   if (!dxbc_cache.empty()) {
     setenv("SPEL2_DXBC_CACHE", dxbc_cache.c_str(), 1);

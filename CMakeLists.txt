@@ -71,6 +71,7 @@ if(TARGET spel2_lifted)
       SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1
       DXVK_WSI_SDL3=1
     )
+    target_compile_options(spel2_lifted PRIVATE -fno-stack-protector)
     if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       find_program(SPEL2_LLD ld.lld)
       if(SPEL2_LLD)

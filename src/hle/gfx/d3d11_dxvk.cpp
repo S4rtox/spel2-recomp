@@ -284,7 +284,11 @@ inline uint64_t NativeKey(IUnknown* p, ComKind k) {
 inline bool ProfileEnabled() {
   static const bool enabled = [] {
     const char* e = std::getenv("SPEL2_PROFILE");
+#ifdef __ANDROID__
+    return !(e && std::strcmp(e, "0") == 0);
+#else
     return e && *e && std::strcmp(e, "0") != 0;
+#endif
   }();
   return enabled;
 }
@@ -1142,7 +1146,8 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
     uint64_t present_t1 = NowNs();
     if (g_prof_win_start_ns == 0) g_prof_win_start_ns = present_t0;
     g_prof_win_present_ns += (present_t1 - present_t0);
-    if (++g_prof_win_frames == 60) {
+    if (++g_prof_win_frames >= 60 ||
+        (present_t1 - g_prof_win_start_ns) >= 1000000000ull) {
       double inv = 1.0 / double(g_prof_win_frames);
       double total_ms = double(present_t1 - g_prof_win_start_ns) * 1e-6;
       double frame_ms = total_ms * inv;
