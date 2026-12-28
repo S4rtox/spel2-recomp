@@ -15,7 +15,7 @@
 | :--- | :--- | :--- | :--- |
 | **x86-64 lifting, Win64 ABI, SSE/AVX, SEH, base Win32/UCRT HLE** | Do NOT fork `noitadroid` or `mina4mac` (32-bit x86 Python lifters) | **`JTM-rootstorm/SwARc`** (MIT, C++) pinned at `third_party/SwARc` + `patches/swarc/` | Decodes PE64 via Zydis, lifts x64 + SSE3–4.2/AVX with Berkeley SoftFloat NaN/rounding accuracy, supports x64 SEH unwinding, and includes POSIX + SDL3 Win32/UCRT/XInput HLE. |
 | **Linux host D3D11 bringup** | Do NOT write a custom Vulkan/SDL_GPU D3D11 backend on Day 1 | **`dxvk-native`** (`doitsujin/dxvk`) with `DXVK_WSI_DRIVER=SDL3` | Decouples CPU/OS/audio bringup from graphics bringup and provides a pixel-accurate visual reference oracle on desktop Linux. |
-| **Android / Mali D3D11 rendering** | Do NOT implement full Direct3D 11 | Thin COM vtable shim over **SDL3 `SDL_GPU` (Vulkan)** + build-time shader compilation (`dxc`/`glslang`/`spirv-cross`) | Implement only the narrow 2D sprite/lighting/liquid/LUT subset recorded in a RenderDoc frame capture; pre-compile shaders (and transcode textures if BCn) on PC at build time. |
+| **Android / Mali D3D11 rendering** | Do NOT write a custom Vulkan/SDL_GPU D3D11 backend on Day 1 | Cross-compiled **`dxvk-native` 1.9.2b** (Vulkan 1.1 + Android `ANativeWindow` WSI) + PC build-time DXBC shader precompilation (`libvkd3d-shader`), referencing **`zwaetschge/pizza-tower-android`** and **`brayan6264/dxvk-mali-android`** for Mali quirks | M4 confirmed zero BCn/DXT textures (all 8 DXGI formats are uncompressed) and 198 `vs_4_0`/`ps_4_0` shaders with 7 simple single-source blend combinations, so reusing `src/hle/gfx/d3d11_dxvk.cpp` on Android avoids re-debugging parity. Keep `SDL_GPU` (`d3d11_sdlgpu`) strictly as a fallback if Mali-G720 hits an unfixable DXVK driver bug. |
 | **Spelunky 2 internals, assets, & shaders** | Do NOT reverse-engineer structs or pack formats blind | **`spelunky-fyi/modlunky2`**, **`spelunky-fyi/overlunky`**, **`spelunky-fyi/Playlunky`** | Open-source community RE documenting `Spel2.exe`'s embedded asset container, `shaders.hlsl`, internal structs, signatures, and FMOD hooks. |
 | **Android 39-bit VA & runtime quirks** | Do NOT rediscover known Android failures | **`GabrielGabriel197/Spelunky2-Android-Patch`** & **`jevonlipsey/spelunky2-43aspect`** | Documents `Spel2.exe`'s 7–8 TiB heap reservation hints (`0x7017F800000` / mask `0xFE`) breaking Android's 39-bit (512 GiB) VA limit, muted FMOD SFX/music buses on startup (`force_audio` / `local.cfg`), duplicate controller registration (`single_pad`), and UI aspect-ratio math. |
 | **FMOD audio on Android** | Do NOT reimplement FMOD Studio | User-supplied official **FMOD Engine Android ARM64 `.so`** binaries from `fmod.com` | Respects FMOD licensing while matching original audio behavior. |
@@ -34,16 +34,16 @@ third_party/SwARc/   Upstream PE64 lifter (Zydis), x64/SSE/AVX/SEH runtime, base
 patches/swarc/       Isolated local patches applied on top of pinned SwARc
 metadata/            Clean-room addresses, hashes, labels ONLY (supported_builds, manifest, icalls, symbols)
 src/hle/             Spelunky 2-specific Win64 HLE (memory_39bit, win32_fs, steam_stub, discord_stub, fmod_bridge, input_sdl3)
-src/hle/gfx/         Dual D3D11 shims: d3d11_dxvk (M4 Linux oracle) and d3d11_sdlgpu (M5/M6 Mali Vulkan)
-src/shaders/         Build-time HLSL/DXBC -> SPIR-V translation pipeline (dxc / glslang / spirv-cross)
-android/             Gradle project, SDL3 Android glue, asset/SPIR-V packaging, touch overlay
+src/hle/gfx/         D3D11 shim: d3d11_dxvk (Linux oracle & primary M5/M6 Android path); d3d11_sdlgpu (fallback only)
+src/shaders/         Build-time HLSL -> DXBC shader precompilation pipeline (libvkd3d-shader; optional SPIR-V fallback)
+android/             Gradle project, SDL3 Android glue, dxvk-native 1.9.2b + DXBC cache packaging, touch overlay
 build/               Ephemeral machine outputs (ignored by Git; includes build/generated/ lifted C++)
 ```
 
 ## Dual Graphics Backend Strategy
 
-1. **M4 Reference Oracle (`src/hle/gfx/d3d11_dxvk.cpp`):** Links `libdxvk-native` with `DXVK_WSI_DRIVER=SDL3` on desktop Linux so OS, CPU, input, audio, and save bringup stay decoupled from renderer bringup.
-2. **M5/M6 Mali Target (`src/hle/gfx/d3d11_sdlgpu.cpp`):** Thin COM vtable shim implementing only the `ID3D11Device`, `ID3D11DeviceContext`, and `IDXGISwapChain` methods, states, and formats observed in the M4 RenderDoc frame capture over SDL3 `SDL_GPU` (Vulkan). Shaders are pre-compiled to SPIR-V at PC build time and matched by hash; any BCn textures flagged in M1 are transcoded at PC build time (ASTC or RGBA8) for Mali-G720 MC8 compatibility.
+1. **M4 Reference Oracle & Primary M5/M6 Path (`src/hle/gfx/d3d11_dxvk.cpp`):** Links `libdxvk-native` (`DXVK_WSI_DRIVER=SDL3` on desktop Linux; `dxvk-native` 1.9.2b Vulkan 1.1 + Android `ANativeWindow` WSI on Android, referencing `zwaetschge/pizza-tower-android` and `brayan6264/dxvk-mali-android` for Mali quirks). M4 confirmed zero BCn/DXT textures (all 8 DXGI formats uncompressed) and 198 `vs_4_0`/`ps_4_0` shaders, so reusing `d3d11_dxvk.cpp` directly preserves 1:1 parity and removes runtime `libvkd3d-shader` from Android via PC build-time DXBC shader precompilation (`src/shaders/`).
+2. **Fallback Only (`src/hle/gfx/d3d11_sdlgpu.cpp`):** Retained strictly as an emergency fallback if Mali-G720 hits an unfixable `dxvk-native` Vulkan driver bug during M6. If triggered, implement only the narrow D3D11 subset over SDL3 `SDL_GPU` (Vulkan) with build-time SPIR-V translation.
 
 ## Runtime Mitigations (Audio & 39-bit VA)
 

@@ -34,23 +34,22 @@ Fixed M0–M7 phases, machine-verifiable exit gates, and annotated Git checkpoin
 - Wire `src/hle/gfx/d3d11_dxvk.cpp` to `libdxvk-native` (`DXVK_WSI_DRIVER=SDL3`).
 - Wire `src/hle/fmod_bridge.cpp` (dynamic FMOD SDK or WASAPI->SDL3 Audio if static) and verify startup mixer bus volumes against `local.cfg`.
 - Wire `src/hle/input_sdl3.cpp` (SDL3 controller/keyboard -> XInput/RawInput + `single_pad` duplicate-player guard).
-- **Exit gate:** Title screen, Camp, and 1-1 play smoothly with audio and saves on desktop Linux; capture a full RenderDoc frame dump of gameplay (including liquids, lighting, and color-grading LUT).
+- **Exit gate:** Title screen, Camp, and 1-1 play smoothly (including large/liquid rooms such as Camp and Volcana after CPU/bridge optimization) with audio and saves on desktop Linux; M4 confirmed zero BCn/DXT textures and 198 `vs_4_0`/`ps_4_0` shaders (no F9 manifest hotkey needed unless the `SDL_GPU` fallback is triggered).
 
-## M5: Minimal D3D11 -> `SDL_GPU` Backend + Build-Time Shaders (`checkpoint/m5-sdlgpu-parity`)
-- Parse the M4 RenderDoc capture into an exact manifest of every `ID3D11Device`, `ID3D11DeviceContext`, `IDXGISwapChain` method, blend state, render target, and texture format used.
-- Implement `src/hle/gfx/d3d11_sdlgpu.cpp` over SDL3 `SDL_GPU` (Vulkan) strictly for that recorded subset.
-- Implement `src/shaders/` build-time shader translation (HLSL/DXBC -> SPIR-V via `dxc`/`spirv-cross`) bound by hash in `CreateVertexShader`/`CreatePixelShader`.
-- If M1 found BCn textures that glitch on Mali, add build-time transcoding (ASTC or RGBA8) to the asset packager (build-time BCn/DXT decoding for Mali-G720 validated by `mewdroid-duo`/`pcrecomp`).
-- **Exit gate:** Visual parity on Linux between `d3d11_sdlgpu` and `d3d11_dxvk` reference frames (Y-axis orientation, alpha blending, liquids, lighting, LUT colors).
+## M5: Android `dxvk-native` 1.9.2b & Build-Time DXBC Shader Cache (`checkpoint/m5-dxvk-android`)
+- Cross-compile **`dxvk-native` 1.9.2b** (Vulkan 1.1 + Android `ANativeWindow` WSI), referencing `zwaetschge/pizza-tower-android` and `brayan6264/dxvk-mali-android` for Mali quirks, so our already-verified `src/hle/gfx/d3d11_dxvk.cpp` runs on both desktop Linux and Android ARM64.
+- Implement `src/shaders/` build-time shader precompilation: compile all 198 `shaders.hlsl` permutations to DXBC blobs on PC (`libvkd3d-shader`) and load them by entry/target/defines hash in `D3DCompile`, removing runtime `libvkd3d-shader` from Android for instant startup.
+- Keep `src/hle/gfx/d3d11_sdlgpu.cpp` (SDL3 `SDL_GPU` Vulkan + build-time SPIR-V) strictly as a fallback if Mali-G720 hits an unfixable `dxvk-native` Vulkan driver bug in M6.
+- **Exit gate:** PC-side DXBC cache matches all 198 `shaders.hlsl` permutations with instant startup and 1:1 visual parity on Linux, and `dxvk-native` 1.9.2b cross-compiles cleanly for `arm64-v8a` inside `android`.
 
 ## M6: Android ARM64 Cross-Compile & POCO X8 Pro Bringup (`checkpoint/m6-android-boot`)
-- Cross-compile `libspel2.so` (`arm64-v8a`) inside `android` (`aarch64-linux-android29-clang++`, `lld`, `-O2`, ThinLTO), referencing `BelmanteGu/CelesteAndroid` for SDL3 (`SDL_GPU` Vulkan + GLES fallback) NDK r27 cross-compile setup, `SDLActivity` + `org.fmod.FMOD.init` Java glue, and two-process (`:game`) Android lifecycle isolation.
-- Link SDL3 Android + user-supplied FMOD Android ARM64 `.so`s; package Gradle APK with precompiled SPIR-V shaders and user asset payload (ref: `mewdroid-duo` clean-room Docker/NDK packaging + in-app game-data import flow).
-- Deploy via `adb install` to POCO X8 Pro (Dimensity 8500-Ultra / Mali-G720 MC8) and validate via `adb logcat`: 39-bit VA allocations, Mali-G720 Vulkan/`SDL_GPU` pipeline creation, and FMOD bus volumes.
+- Cross-compile `libspel2.so` (`arm64-v8a`) inside `android` (`aarch64-linux-android29-clang++`, `lld`, `-O2`/`-O3`, ThinLTO), referencing `BelmanteGu/CelesteAndroid` for SDL3 Android NDK r27 cross-compile setup, `SDLActivity` + `org.fmod.FMOD.init` Java glue, and two-process (`:game`) Android lifecycle isolation.
+- Link `dxvk-native` 1.9.2b Android (`arm64-v8a`), SDL3 Android, and user-supplied FMOD Android ARM64 `.so`s; package Gradle APK with precompiled DXBC shader cache and user asset payload (ref: `mewdroid-duo` clean-room Docker/NDK packaging + in-app game-data import flow). Keep `d3d11_sdlgpu` + SPIR-V strictly as a fallback if Mali-G720 hits an unfixable DXVK driver bug.
+- Deploy via `adb install` to POCO X8 Pro (Dimensity 8500-Ultra / Mali-G720 MC8) and validate via `adb logcat`: 39-bit VA allocations, Mali-G720 Vulkan/`dxvk-native` pipeline creation, and FMOD bus volumes.
 - **Exit gate:** Boots, renders cleanly, plays audio, and runs stably on POCO X8 Pro with a controller.
 
 ## M7: End-User Builder CLI & Touch Controls (`checkpoint/m7-builder-release`)
-- Finalize `./scripts/build-android.sh --game-dir <path> --fmod-sdk <path> --out spel2-android.apk` running inside `android` (validates SHA-256 -> lifts -> compiles shaders -> cross-compiles -> builds signed local APK).
+- Finalize `./scripts/build-android.sh --game-dir <path> --fmod-sdk <path> --out spel2-android.apk` running inside `android` (validates SHA-256 -> lifts -> precompiles DXBC shaders -> cross-compiles -> builds signed local APK).
 - Add configurable SDL3 touch overlay + aspect-ratio/safe-area handling (referencing `jevonlipsey/spelunky2-43aspect`), plus `CelesteAndroid` SDL3 Android landscape/Esc lifecycle fixes and save import/export + Android cloud-backup exclusions.
 - Document optional post-M7 Cranelift/`iced-x86` on-device JIT path (ref: `mewdroid-duo`/`pcrecomp`).
 - Complete clean-room `README.md`.
