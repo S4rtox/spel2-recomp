@@ -3,7 +3,9 @@ package com.spel2recomp.app;
 import android.content.Context;
 import android.os.Bundle;
 import android.os.Process;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
@@ -178,11 +180,40 @@ public class GameActivity extends SDLActivity {
         }
         File dataDir = new File(getFilesDir(), "data");
         dataDir.mkdirs();
+
+        // Default to 720p height at the phone's native landscape aspect ratio
+        // (e.g. 2756x1268 -> 1564x720) so Mali-G720 avoids running Spelunky 2's
+        // 21 full-screen render targets at 3.5 MP.
+        int scaledW = 1280;
+        int scaledH = 720;
+        try {
+            DisplayMetrics dm = new DisplayMetrics();
+            WindowManager wm = getWindowManager();
+            if (wm != null) {
+                Display disp = wm.getDefaultDisplay();
+                if (disp != null) {
+                    disp.getRealMetrics(dm);
+                    int realW = Math.max(dm.widthPixels, dm.heightPixels);
+                    int realH = Math.min(dm.widthPixels, dm.heightPixels);
+                    if (realH > 720) {
+                        scaledH = 720;
+                        scaledW = ((int) Math.round((double) realW * 720.0 / (double) realH)) & ~1;
+                    } else if (realW > 0 && realH > 0) {
+                        scaledW = realW;
+                        scaledH = realH;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to query real display metrics, defaulting to 1280x720", t);
+        }
+
         return new String[] {
                 "--game-dir", gameDir,
                 "--exe", exePath,
                 "--data-dir", dataDir.getAbsolutePath(),
-                "--dxbc-cache", dxbcCachePath
+                "--dxbc-cache", dxbcCachePath,
+                "--desktop", scaledW + "x" + scaledH
         };
     }
 

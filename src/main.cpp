@@ -62,11 +62,12 @@ void StartAndroidLogRedirect() {
 void PrintUsage(const char* argv0) {
   std::fprintf(stderr,
                "Usage: %s [--game-dir <dir>] [--exe <path>] [--data-dir <dir>]\n"
-               "          [--dxbc-cache <path>] [--args <str>]\n"
+               "          [--dxbc-cache <path>] [--desktop <WxH>] [--args <str>]\n"
                "  --game-dir <dir>     Host directory containing Spel2.exe (default: /input/spelunky2)\n"
                "  --exe <path>         Path to Spel2.exe (default: <game-dir>/Spel2.exe)\n"
                "  --data-dir <dir>     Writable save/config directory (sets XDG_DATA_HOME)\n"
                "  --dxbc-cache <path>  Path to precompiled DXBC shader cache (sets SPEL2_DXBC_CACHE)\n"
+               "  --desktop <WxH>      Override reported desktop resolution (sets SPEL2_DESKTOP)\n"
                "  --args <str>         Guest command-line arguments\n",
                argv0);
 }
@@ -88,6 +89,7 @@ int main(int argc, char** argv)
   std::string exe_path;
   std::string data_dir;
   std::string dxbc_cache;
+  std::string desktop_size;
   std::string game_args;
 
   for (int i = 1; i < argc; ++i) {
@@ -103,6 +105,8 @@ int main(int argc, char** argv)
       data_dir = argv[++i];
     } else if (arg == "--dxbc-cache" && i + 1 < argc) {
       dxbc_cache = argv[++i];
+    } else if (arg == "--desktop" && i + 1 < argc) {
+      desktop_size = argv[++i];
     } else if (arg == "--args" && i + 1 < argc) {
       game_args = argv[++i];
     } else {
@@ -126,7 +130,7 @@ int main(int argc, char** argv)
         conf << "dxvk.numCompilerThreads = 2\n"
                 "dxgi.numBackBuffers = 3\n"
                 "dxgi.maxFrameLatency = 2\n"
-                "dxgi.maxFrameRate = 60\n";
+                "d3d11.relaxedBarriers = True\n";
         conf.close();
         setenv("DXVK_CONFIG_FILE", conf_path.c_str(), 0);
         std::fprintf(stderr, "[android] DXVK_CONFIG_FILE=%s\n", conf_path.c_str());
@@ -136,6 +140,9 @@ int main(int argc, char** argv)
   }
   if (!dxbc_cache.empty()) {
     setenv("SPEL2_DXBC_CACHE", dxbc_cache.c_str(), 1);
+  }
+  if (!desktop_size.empty()) {
+    setenv("SPEL2_DESKTOP", desktop_size.c_str(), 1);
   }
 
   if (exe_path.empty()) {

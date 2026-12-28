@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/display.h"
 #include "runtime/log.h"
 #include "win32/hle.h"
 #include "win32/kernel32_state.h"
@@ -1004,6 +1007,8 @@ HLE64(kDxgiDll, __dxgi_factory_create_swapchain, kCdecl) {
   HRESULT hr = f->CreateSwapChain(dev, &desc, &sc);
   if (SUCCEEDED(hr) && sc) {
     Wr64(ppv, WrapCom(sc, ComKind::DxgiSwapChain));
+    std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u)\n",
+                 desc.BufferDesc.Width, desc.BufferDesc.Height, uint32_t(desc.BufferDesc.Format));
     RecordMethod("IDXGIFactory::CreateSwapChain");
     if (ManifestActive()) {
       std::ostringstream os;
@@ -1069,6 +1074,69 @@ HLE64(kDxgiDll, __dxgi_adapter_check_iface, kCdecl) {
 
 // ---- IDXGIOutput ------------------------------------------------------------
 
+#ifdef __ANDROID__
+std::vector<DXGI_MODE_DESC> AndroidDisplayModes(DXGI_FORMAT fmt) {
+  int phys_w = 0, phys_h = 0;
+  if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
+    const float d = dm->pixel_density > 0 ? dm->pixel_density : 1.0f;
+    phys_w = int(std::lround(float(dm->w) * d));
+    phys_h = int(std::lround(float(dm->h) * d));
+    if (phys_h > phys_w) std::swap(phys_w, phys_h);
+  }
+  int desk_w = 0, desk_h = 0;
+  recomp::DesktopSize(&desk_w, &desk_h);
+  if (desk_w <= 0 || desk_h <= 0) {
+    desk_w = 1280;
+    desk_h = 720;
+  }
+
+  std::vector<std::pair<uint32_t, uint32_t>> sizes;
+  auto add = [&](int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (phys_w > 0 && phys_h > 0 && (w > phys_w || h > phys_h)) return;
+    uint32_t ew = uint32_t(w) & ~1u;
+    uint32_t eh = uint32_t(h) & ~1u;
+    if (!ew || !eh) return;
+    for (const auto& s : sizes) {
+      if (s.first == ew && s.second == eh) return;
+    }
+    sizes.emplace_back(ew, eh);
+  };
+
+  add(1280, 720);
+  if (phys_w > 0 && phys_h > 0) {
+    add(int(std::lround(double(phys_w) * 540.0 / double(phys_h))), 540);
+    add(desk_w, desk_h);
+    add(1920, 1080);
+    add(int(std::lround(double(phys_w) * 1080.0 / double(phys_h))), 1080);
+    add(phys_w, phys_h);
+  } else {
+    add(desk_w, desk_h);
+    add(1920, 1080);
+  }
+
+  std::sort(sizes.begin(), sizes.end(), [](const auto& a, const auto& b) {
+    const uint64_t pa = uint64_t(a.first) * uint64_t(a.second);
+    const uint64_t pb = uint64_t(b.first) * uint64_t(b.second);
+    return pa != pb ? pa < pb : a.first < b.first;
+  });
+
+  std::vector<DXGI_MODE_DESC> out;
+  out.reserve(sizes.size());
+  for (const auto& [w, h] : sizes) {
+    DXGI_MODE_DESC md{};
+    md.Width = w;
+    md.Height = h;
+    md.RefreshRate = {60u, 1u};
+    md.Format = fmt;
+    md.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    md.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    out.push_back(md);
+  }
+  return out;
+}
+#endif
+
 HLE64(kDxgiDll, __dxgi_output_get_desc, kCdecl) {
   auto* o = Unwrap<IDXGIOutput>(Arg(c, 0));
   gaddr desc_va = Arg(c, 1);
@@ -1078,10 +1146,26 @@ HLE64(kDxgiDll, __dxgi_output_get_desc, kCdecl) {
   if (FAILED(hr)) return uint32_t(hr);
   WinDxgiOutputDesc wd{};
   WcharToUtf16(nd.DeviceName, 32, wd.device_name);
+#ifdef __ANDROID__
+  int dw = 0, dh = 0;
+  recomp::DesktopSize(&dw, &dh);
+  if (dw > 0 && dh > 0) {
+    wd.desktop_left = 0;
+    wd.desktop_top = 0;
+    wd.desktop_right = dw;
+    wd.desktop_bottom = dh;
+  } else {
+    wd.desktop_left = nd.DesktopCoordinates.left;
+    wd.desktop_top = nd.DesktopCoordinates.top;
+    wd.desktop_right = nd.DesktopCoordinates.right;
+    wd.desktop_bottom = nd.DesktopCoordinates.bottom;
+  }
+#else
   wd.desktop_left = nd.DesktopCoordinates.left;
   wd.desktop_top = nd.DesktopCoordinates.top;
   wd.desktop_right = nd.DesktopCoordinates.right;
   wd.desktop_bottom = nd.DesktopCoordinates.bottom;
+#endif
   wd.attached_to_desktop = nd.AttachedToDesktop;
   wd.rotation = uint32_t(nd.Rotation);
   wd.monitor = 0x00050001u;
@@ -1096,11 +1180,28 @@ HLE64(kDxgiDll, __dxgi_output_get_modes, kCdecl) {
   gaddr pnum = Arg(c, 3);
   gaddr pdesc = Arg(c, 4);
   if (!o || !pnum) return kEInvalidArg;
+#ifdef __ANDROID__
+  (void)flags;
+  auto modes = AndroidDisplayModes(fmt);
+  if (!pdesc) {
+    Wr32(pnum, uint32_t(modes.size()));
+    return kSOk;
+  }
+  const UINT cap = Rd32(pnum);
+  const UINT copy_n = std::min<UINT>(cap, uint32_t(modes.size()));
+  for (UINT i = 0; i < copy_n; ++i) {
+    std::memcpy(GPtr(pdesc + uint64_t(i) * sizeof(DXGI_MODE_DESC)), &modes[i],
+                sizeof(DXGI_MODE_DESC));
+  }
+  Wr32(pnum, copy_n);
+  return copy_n < modes.size() ? 0x087A0001u /* DXGI_ERROR_MORE_DATA */ : kSOk;
+#else
   UINT num = Rd32(pnum);
   HRESULT hr = o->GetDisplayModeList(
       fmt, flags, &num, pdesc ? reinterpret_cast<DXGI_MODE_DESC*>(GPtr(pdesc)) : nullptr);
   Wr32(pnum, num);
   return uint32_t(hr);
+#endif
 }
 
 HLE64(kDxgiDll, __dxgi_output_find_closest, kCdecl) {
@@ -1109,9 +1210,30 @@ HLE64(kDxgiDll, __dxgi_output_find_closest, kCdecl) {
   gaddr pclosest = Arg(c, 2);
   auto* dev = Unwrap<IUnknown>(Arg(c, 3));
   if (!o || !pmatch || !pclosest) return kEInvalidArg;
+#ifdef __ANDROID__
+  (void)dev;
+  DXGI_MODE_DESC want{};
+  std::memcpy(&want, GPtr(pmatch), sizeof(want));
+  auto modes = AndroidDisplayModes(want.Format != DXGI_FORMAT_UNKNOWN
+                                       ? want.Format
+                                       : DXGI_FORMAT_R8G8B8A8_UNORM);
+  const DXGI_MODE_DESC* best = &modes.front();
+  int64_t best_dist = INT64_MAX;
+  for (const auto& m : modes) {
+    const int64_t dist = std::llabs(int64_t(m.Width) - int64_t(want.Width)) +
+                         std::llabs(int64_t(m.Height) - int64_t(want.Height));
+    if (dist < best_dist) {
+      best_dist = dist;
+      best = &m;
+    }
+  }
+  std::memcpy(GPtr(pclosest), best, sizeof(*best));
+  return kSOk;
+#else
   return uint32_t(o->FindClosestMatchingMode(
       reinterpret_cast<const DXGI_MODE_DESC*>(GPtr(pmatch)),
       reinterpret_cast<DXGI_MODE_DESC*>(GPtr(pclosest)), dev));
+#endif
 }
 
 HLE64(kDxgiDll, __dxgi_output_wait_vblank, kCdecl) {
@@ -1241,8 +1363,11 @@ HLE64(kDxgiDll, __dxgi_sc_get_desc, kCdecl) {
 HLE64(kDxgiDll, __dxgi_sc_resize_buffers, kCdecl) {
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   if (!sc) return kEInvalidArg;
-  return uint32_t(sc->ResizeBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                                    uint32_t(Arg(c, 3)), DXGI_FORMAT(uint32_t(Arg(c, 4))),
+  const uint32_t w = uint32_t(Arg(c, 2));
+  const uint32_t h = uint32_t(Arg(c, 3));
+  const uint32_t fmt = uint32_t(Arg(c, 4));
+  std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u) [ResizeBuffers]\n", w, h, fmt);
+  return uint32_t(sc->ResizeBuffers(uint32_t(Arg(c, 1)), w, h, DXGI_FORMAT(fmt),
                                     uint32_t(Arg(c, 5))));
 }
 
@@ -2789,6 +2914,11 @@ HLE64(kD3d11Dll, D3D11CreateDeviceAndSwapChain, 12) {
   if (pp_dev) Wr64(pp_dev, (SUCCEEDED(hr) && dev) ? WrapCom(dev, ComKind::D3dDevice) : 0);
   if (p_fl && SUCCEEDED(hr)) Wr32(p_fl, uint32_t(out_fl));
   if (pp_ctx) Wr64(pp_ctx, (SUCCEEDED(hr) && ctx) ? WrapCom(ctx, ComKind::D3dContext) : 0);
+  if (SUCCEEDED(hr) && sc && sc_desc_va) {
+    std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u)\n",
+                 sc_desc.BufferDesc.Width, sc_desc.BufferDesc.Height,
+                 uint32_t(sc_desc.BufferDesc.Format));
+  }
   if (SUCCEEDED(hr) && sc && sc_desc_va && ManifestActive()) {
     RecordMethod("d3d11!D3D11CreateDeviceAndSwapChain");
     std::ostringstream os;
