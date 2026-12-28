@@ -10,6 +10,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -193,6 +194,15 @@ void RefreshPadsLocked() {
       p = PadSlot{};
     }
   }
+
+  const auto now = std::chrono::steady_clock::now();
+  static std::chrono::steady_clock::time_point last_scan{};
+  static bool scanned_once = false;
+  if (scanned_once && (now - last_scan) < std::chrono::milliseconds(500)) {
+    return;
+  }
+  last_scan = now;
+  scanned_once = true;
 
   const uint32_t max_slots = MaxPadSlots();
   int count = 0;

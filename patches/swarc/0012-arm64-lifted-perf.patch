@@ -1,0 +1,184 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f4882d9..2b6a9c1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -287,6 +287,8 @@ add_library(recomp_x86 SHARED
+ target_link_libraries(recomp_x86 PUBLIC recomp_base recomp_x87 SDL3::SDL3
+                       PRIVATE recomp_gfx)  # presentation (x86/present.cpp)
+ 
++option(RECOMP_LIFT_NONCALL_EXCEPTIONS "Compile lifted code with -fnon-call-exceptions (32-bit SEH faults)" ON)
++
+ # recomp_add_lifted(<target> <dir> [LINK <platform library>]): the
+ # lifter's output in <dir> (globbed, so re-run cmake after lifting), with
+ # the registration of its function table (x86/lifted_table.cpp).
+@@ -329,8 +331,11 @@ function(recomp_add_lifted_files target)
+   # -fnon-call-exceptions: guest access violations are raised from the
+   # SIGSEGV handler and may unwind (GuestResume) out of the faulting frame.
+   target_compile_options(${target} PRIVATE -O2 -g0 -fno-strict-aliasing
+-                         -fnon-call-exceptions ${RECOMP_X87_FP_FLAGS}
++                         ${RECOMP_X87_FP_FLAGS}
+                          ${RECOMP_FAULT_FRAME_FLAGS})
++  if(RECOMP_LIFT_NONCALL_EXCEPTIONS)
++    target_compile_options(${target} PRIVATE -fnon-call-exceptions)
++  endif()
+ endfunction()
+ 
+ # recomp_add_lift_tests(EXE <exe> SYMBOLS <dir> MANIFEST <file> [X64]):
+diff --git a/src/x86/dispatch.cpp b/src/x86/dispatch.cpp
+index 54149d0..4d8e3a1 100644
+--- a/src/x86/dispatch.cpp
++++ b/src/x86/dispatch.cpp
+@@ -34,6 +34,9 @@
+ namespace recomp {
+ 
+ uint8_t* g_guest_base = nullptr;
++uint64_t g_exe_lo = 0;
++uint64_t g_exe_size = 0;
++const GuestFn* g_exe_table = nullptr;
+ 
+ namespace {
+ 
+@@ -369,8 +372,12 @@ void InitDispatch() {
+            "x86/lifted_table.cpp into it)");
+   InstallFaultHandler();
+   for (const auto& [lo, size] : g_proc->code) {
+-    if (!g_exe.size)
++    if (!g_exe.size) {
+       g_exe = RangeOf(lo, size);
++      g_exe_lo = g_exe.lo;
++      g_exe_size = g_exe.size;
++      g_exe_table = g_exe.table.data();
++    }
+     else
+       g_dlls.push_back(RangeOf(lo, size));
+   }
+@@ -382,7 +389,7 @@ bool IsLifted(gaddr va) {
+   return r && r->table[va - r->lo];
+ }
+ 
+-void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
++void DispatchSlow(Ctx& c, uint64_t target, uint64_t va) {
+   const CodeRange* r = &g_exe;
+   if (target - r->lo >= r->size) {
+     if (target - kThunkBase64 < kThunkRegionSize) {
+@@ -403,6 +416,10 @@ void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
+          (unsigned long long)target, (unsigned long long)va);
+ }
+ 
++void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
++  DispatchSlow(c, target, va);
++}
++
+ void Dispatch(Ctx& c, uint32_t target, uint32_t va) {
+   const CodeRange* r = &g_exe;
+   if (target - r->lo >= r->size) {
+diff --git a/src/x86/lifted.h b/src/x86/lifted.h
+index a1b2c3d..d4e5f6a 100644
+--- a/src/x86/lifted.h
++++ b/src/x86/lifted.h
+@@ -16,6 +16,9 @@ namespace recomp {
+ extern uint8_t* g_guest_base;
+ 
+ using GuestFn = void (*)(Ctx&);
++extern uint64_t g_exe_lo;
++extern uint64_t g_exe_size;
++extern const GuestFn* g_exe_table;
+ 
+ // Emitted by the lifter into generated/table.cpp.
+ struct LiftedFn {
+@@ -59,7 +62,21 @@ void Trap(Ctx& c, uint32_t va);                // int3 / int n
+ void RaiseDivideError(Ctx& c, uint32_t va);    // #DE from div/idiv
+ void Probe(Ctx& c, uint32_t va, const char* name);  // manifest probes
+ #else
++[[gnu::noinline, gnu::cold]] void DispatchSlow(Ctx& c, uint64_t target, uint64_t va);
++#ifdef RECOMP_INLINE_DISPATCH
++inline void Dispatch(Ctx& c, uint64_t target, uint64_t va) {
++  const uint64_t off = target - g_exe_lo;
++  if (__builtin_expect(off < g_exe_size, 1)) {
++    if (GuestFn fn = g_exe_table[off]) {
++      fn(c);
++      return;
++    }
++  }
++  DispatchSlow(c, target, va);
++}
++#else
+ void Dispatch(Ctx& c, uint64_t target, uint64_t va);
++#endif
+ [[noreturn]] void Unimplemented(Ctx& c, uint64_t va, const char* what);
+ [[noreturn]] void BadJump(Ctx& c, uint64_t va, uint64_t target);
+ [[noreturn]] void Unreachable(Ctx& c, uint64_t va);
+@@ -658,6 +673,6 @@ bool Cas128(uint8_t* p, uint64_t* lo, uint64_t* hi, uint64_t new_lo, uint64_t ne
+ #ifndef RECOMP_LIFT_X64
+ #define LIFT_ENTER                                                       \
+-  uint8_t* const B = ::recomp::g_guest_base;                                \
++  uint8_t* __restrict const B = ::recomp::g_guest_base;                     \
+   uint32_t eax = c.eax, ecx = c.ecx, edx = c.edx, ebx = c.ebx,           \
+            esp = c.esp, ebp = c.ebp, esi = c.esi, edi = c.edi;           \
+   ::recomp::Flags F;                                                        \
+@@ -667,7 +682,7 @@ bool Cas128(uint8_t* p, uint64_t* lo, uint64_t* hi, uint64_t new_lo, uint64_t ne
+   (void)FS;
+ #else
+ #define LIFT_ENTER                                                       \
+-  uint8_t* const B = ::recomp::g_guest_base;                                \
++  uint8_t* __restrict const B = ::recomp::g_guest_base;                     \
+   uint64_t rax = c.rax, rcx = c.rcx, rdx = c.rdx, rbx = c.rbx,           \
+            rsp = c.rsp, rbp = c.rbp, rsi = c.rsi, rdi = c.rdi;           \
+   uint64_t r8 = c.r8, r9 = c.r9, r10 = c.r10, r11 = c.r11, r12 = c.r12,  \
+diff --git a/src/x86/sse.cpp b/src/x86/sse.cpp
+index b1c2d3e..f4a5b6c 100644
+--- a/src/x86/sse.cpp
++++ b/src/x86/sse.cpp
+@@ -641,6 +641,12 @@ void Ldmxcsr(Ctx& c, uint32_t v, uint64_t va) {
+   if (v & 0xFFFF0000u)
+     FatalF("sse: ldmxcsr %08X sets reserved bits at %08llX (#GP)", v,
+            (unsigned long long)va);
++  static bool warned = false;
++  if (!warned && (v & 0xFFC0u) != 0x1F80u) {
++    warned = true;
++    WarnF("sse: ldmxcsr %08X sets non-default MXCSR mode at %08llX\n", v,
++          (unsigned long long)va);
++  }
+   c.mxcsr = v;
+ }
+ 
+diff --git a/src/x86/sse.h b/src/x86/sse.h
+index c1d2e3f..a4b5c6d 100644
+--- a/src/x86/sse.h
++++ b/src/x86/sse.h
+@@ -54,11 +54,22 @@ inline void St(uint8_t* B, uint64_t a, const Xmm& x, int bytes) {
+ // aligned (#GP otherwise): fatal, naming the instruction.
+ [[noreturn]] void CheckAlignedFail(uint64_t a, uint64_t va, unsigned align);
+ inline void CheckAligned(Ctx&, uint64_t a, uint64_t va) {
++#if defined(RECOMP_FAST_FP) && (RECOMP_FAST_FP >= 2)
++  (void)a;
++  (void)va;
++#else
+   if (__builtin_expect((a & 15u) != 0, 0)) CheckAlignedFail(a, va, 16);
++#endif
+ }
+ // The same for VEX moves that require `align` (16 or 32) bytes.
+ inline void CheckAligned(Ctx&, uint64_t a, uint64_t va, unsigned align) {
++#if defined(RECOMP_FAST_FP) && (RECOMP_FAST_FP >= 2)
++  (void)a;
++  (void)va;
++  (void)align;
++#else
+   if (__builtin_expect((a & (align - 1)) != 0, 0)) CheckAlignedFail(a, va, align);
++#endif
+ }
+ 
+ // ---- floating point ---------------------------------------------------
+@@ -83,7 +92,12 @@ void Cvtdq2psSoft(Ctx& c, Xmm& d, const Xmm& s, uint64_t va);
+ // Default MXCSR: round-to-nearest-even (RC=00), all exceptions masked (0x1F80),
+ // DAZ=0, FTZ=0. When active, native IEEE-754 hardware FP matches x86/ARM64.
+ inline bool FastMxcsr(const Ctx& c) {
++#if RECOMP_FAST_FP >= 2
++  (void)c;
++  return true;
++#else
+   return __builtin_expect((c.mxcsr & 0xFFC0u) == 0x1F80u, 1);
++#endif
+ }
+ template <typename T>
+ inline T FastArithOp(Op op, T a, T b) {

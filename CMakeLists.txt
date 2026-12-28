@@ -12,6 +12,7 @@ if(ANDROID)
   set(SPEL2_DISABLE_RUNTIME_D3DCOMPILER ON CACHE BOOL "" FORCE)
 endif()
 
+set(RECOMP_LIFT_NONCALL_EXCEPTIONS OFF CACHE BOOL "" FORCE)
 set(SWARC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/swarc_src" CACHE PATH "Patched SwARc source directory")
 add_subdirectory("${SWARC_DIR}" swarc)
 
@@ -32,7 +33,7 @@ recomp_add_lifted(spel2_lifted "${SPEL2_GENERATED_DIR}")
 
 if(TARGET spel2_lifted)
   if(SPEL2_FAST_FP)
-    target_compile_definitions(spel2_lifted PRIVATE RECOMP_FAST_FP=1)
+    target_compile_definitions(spel2_lifted PRIVATE RECOMP_FAST_FP=2 RECOMP_INLINE_DISPATCH=1)
   endif()
 
   set(SPEL2_RUNTIME_SOURCES
@@ -55,6 +56,7 @@ if(TARGET spel2_lifted)
 
   if(ANDROID)
     set(SPEL2_ANDROID_SYSROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/android/sysroot" CACHE PATH "Staged Android sysroot (SDL3 + dxvk-native)")
+    set(SPEL2_ANDROID_MARCH "armv8.2-a+dotprod+rcpc" CACHE STRING "ARM64 -march target for Android build")
     find_library(ANDROID_DXVK_D3D11 dxvk_d3d11 PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     find_library(ANDROID_DXVK_DXGI dxvk_dxgi PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
 
@@ -71,7 +73,13 @@ if(TARGET spel2_lifted)
       SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1
       DXVK_WSI_SDL3=1
     )
-    target_compile_options(spel2_lifted PRIVATE -fno-stack-protector)
+    target_compile_options(spel2_lifted PRIVATE -fno-stack-protector "-march=${SPEL2_ANDROID_MARCH}")
+    target_compile_options(spel2 PRIVATE "-march=${SPEL2_ANDROID_MARCH}")
+    foreach(_rt recomp_base recomp_log recomp_x86 recomp_x87 recomp_pe recomp_win32 recomp_ucrt)
+      if(TARGET ${_rt})
+        target_compile_options(${_rt} PRIVATE -O3 "-march=${SPEL2_ANDROID_MARCH}")
+      endif()
+    endforeach()
     if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
       find_program(SPEL2_LLD ld.lld)
       if(SPEL2_LLD)
