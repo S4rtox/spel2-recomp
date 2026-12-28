@@ -5,6 +5,9 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
 enable_testing()
 
+option(SPEL2_FAST_FP "Use native IEEE-754 hardware FP fast path for lifted SSE code" ON)
+option(SPEL2_THIN_LTO "Build spel2_lifted and spel2_recomp with ThinLTO (-flto=thin) and -O3" ON)
+
 set(SWARC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/swarc_src" CACHE PATH "Patched SwARc source directory")
 add_subdirectory("${SWARC_DIR}" swarc)
 
@@ -12,6 +15,9 @@ set(SPEL2_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated" CACHE PATH
 recomp_add_lifted(spel2_lifted "${SPEL2_GENERATED_DIR}")
 
 if(TARGET spel2_lifted)
+  if(SPEL2_FAST_FP)
+    target_compile_definitions(spel2_lifted PRIVATE RECOMP_FAST_FP=1)
+  endif()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(DXVK_D3D11 REQUIRED IMPORTED_TARGET dxvk-d3d11)
   pkg_check_modules(DXVK_DXGI REQUIRED IMPORTED_TARGET dxvk-dxgi)
@@ -35,6 +41,14 @@ if(TARGET spel2_lifted)
   )
   target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_features(spel2_recomp PRIVATE cxx_std_20)
+  if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    find_program(SPEL2_LLD ld.lld)
+    if(SPEL2_LLD)
+      target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
+      target_compile_options(spel2_recomp PRIVATE -O3 -flto=thin)
+      target_link_options(spel2_recomp PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
+    endif()
+  endif()
   target_link_libraries(spel2_recomp PRIVATE
     recomp_win32
     recomp_ucrt

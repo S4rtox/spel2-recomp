@@ -1,0 +1,456 @@
+diff --git a/src/x86/sse.cpp b/src/x86/sse.cpp
+index 24e3cbe..d270b80 100644
+--- a/src/x86/sse.cpp
++++ b/src/x86/sse.cpp
+@@ -441,21 +441,13 @@ void Rcp(Xmm& d, const Xmm& s) {
+   d = r;
+ }
+ 
+-void CheckAligned(Ctx& c, uint64_t a, uint64_t va) {
+-  (void)c;
+-  if (a & 15)
+-    FatalF("sse: misaligned 16-byte operand %08llX at %08llX (#GP)",
+-           (unsigned long long)a, (unsigned long long)va);
++[[noreturn]] void CheckAlignedFail(uint64_t a, uint64_t va, unsigned align) {
++  FatalF("sse: misaligned %u-byte operand %08llX at %08llX (#GP)", align,
++         (unsigned long long)a, (unsigned long long)va);
+ }
+ 
+-void CheckAligned(Ctx& c, uint64_t a, uint64_t va, unsigned align) {
+-  (void)c;
+-  if (a & (align - 1))
+-    FatalF("sse: misaligned %u-byte operand %08llX at %08llX (#GP)", align,
+-           (unsigned long long)a, (unsigned long long)va);
+-}
+-
+-void Arith(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s,
++namespace detail {
++void ArithSoft(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s,
+            uint64_t va) {
+   if (dbl)
+     ArithT<true>(c, op, lanes, d, s, va);
+@@ -463,7 +455,7 @@ void Arith(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s,
+     ArithT<false>(c, op, lanes, d, s, va);
+ }
+ 
+-void Cmp(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred,
++void CmpSoft(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred,
+          uint64_t va) {
+   if (dbl)
+     CmpT<true>(c, lanes, d, s, pred, va);
+@@ -471,17 +463,18 @@ void Cmp(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred,
+     CmpT<false>(c, lanes, d, s, pred, va);
+ }
+ 
+-int Comi(Ctx& c, bool dbl, bool ordered, const Xmm& a, const Xmm& b,
++int ComiSoft(Ctx& c, bool dbl, bool ordered, const Xmm& a, const Xmm& b,
+          uint64_t va) {
+   return dbl ? ComiT<true>(c, ordered, a, b, va) : ComiT<false>(c, ordered, a, b, va);
+ }
+ 
+-void Sqrt(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
++void SqrtSoft(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
+   if (dbl)
+     SqrtT<true>(c, lanes, d, s, va);
+   else
+     SqrtT<false>(c, lanes, d, s, va);
+ }
++}  // namespace detail
+ 
+ // For a positive normal x, the float nearest to y = 1/sqrt(x). A first
+ // guess from binary64 (sqrt, then a division: two roundings, then a
+@@ -528,9 +521,8 @@ void Rsqrt(Xmm& d, const Xmm& s) {
+   d = r;
+ }
+ 
+-void Cvtsi2sd(Xmm& d, int32_t v) { SetLane<uint64_t>(d, 0, i32_to_f64(v).v); }
+-
+-uint32_t CvtToI32(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
++namespace detail {
++uint32_t CvtToI32Soft(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
+   Scope sc(c, va);
+   uint8_t mode = truncate ? uint8_t(softfloat_round_minMag) : RoundingMode(c.mxcsr);
+   sc.Begin();
+@@ -541,7 +533,7 @@ uint32_t CvtToI32(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
+   return uint32_t(r);
+ }
+ 
+-uint64_t CvtToI64(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
++uint64_t CvtToI64Soft(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
+   Scope sc(c, va);
+   uint8_t mode = truncate ? uint8_t(softfloat_round_minMag) : RoundingMode(c.mxcsr);
+   sc.Begin();
+@@ -552,7 +544,7 @@ uint64_t CvtToI64(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
+   return uint64_t(r);
+ }
+ 
+-void MinMax(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s,
++void MinMaxSoft(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s,
+             uint64_t va) {
+   if (dbl)
+     MinMaxT<true>(c, max, lanes, d, s, va);
+@@ -560,7 +552,7 @@ void MinMax(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s,
+     MinMaxT<false>(c, max, lanes, d, s, va);
+ }
+ 
+-void CvtFloat(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
++void CvtFloatSoft(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
+   Scope sc(c, va);
+   Xmm r = d;
+   if (to_dbl) {
+@@ -575,7 +567,7 @@ void CvtFloat(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va)
+   d = r;
+ }
+ 
+-void CvtIntToF(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va) {
++void CvtIntToFSoft(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va) {
+   Scope sc(c, va);
+   sc.Begin();
+   if (dbl)
+@@ -586,7 +578,7 @@ void CvtIntToF(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va) {
+   sc.Finish();
+ }
+ 
+-void CvtToDq(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va) {
++void CvtToDqSoft(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va) {
+   Scope sc(c, va);
+   const uint8_t mode = truncate ? uint8_t(softfloat_round_minMag) : RoundingMode(c.mxcsr);
+   Xmm r{};
+@@ -601,7 +593,7 @@ void CvtToDq(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va)
+   d = r;
+ }
+ 
+-void Cvtdq2ps(Ctx& c, Xmm& d, const Xmm& s, uint64_t va) {
++void Cvtdq2psSoft(Ctx& c, Xmm& d, const Xmm& s, uint64_t va) {
+   Scope sc(c, va);
+   Xmm r;
+   sc.Begin();
+@@ -610,6 +602,7 @@ void Cvtdq2ps(Ctx& c, Xmm& d, const Xmm& s, uint64_t va) {
+   sc.Finish();
+   d = r;
+ }
++}  // namespace detail
+ 
+ // F16C. Half to single is exact: no rounding, DAZ and FTZ do not apply;
+ // an SNaN is quieted (IE), NaNs keep their payload.
+diff --git a/src/x86/sse.h b/src/x86/sse.h
+index f367eb9..e47fd52 100644
+--- a/src/x86/sse.h
++++ b/src/x86/sse.h
+@@ -18,6 +18,7 @@
+ // Only the forms the supported games use are implemented; the lifter
+ // reports the rest as unimplemented.
+ 
++#include <cmath>
+ #include <cstdint>
+ #include <cstring>
+ #include <limits>
+@@ -51,34 +52,256 @@ inline void St(uint8_t* B, uint64_t a, const Xmm& x, int bytes) {
+ }
+ // Legacy-SSE m128 operands other than movups/movupd/movdqu must be 16-byte
+ // aligned (#GP otherwise): fatal, naming the instruction.
+-void CheckAligned(Ctx& c, uint64_t a, uint64_t va);
++[[noreturn]] void CheckAlignedFail(uint64_t a, uint64_t va, unsigned align);
++inline void CheckAligned(Ctx&, uint64_t a, uint64_t va) {
++  if (__builtin_expect((a & 15u) != 0, 0)) CheckAlignedFail(a, va, 16);
++}
+ // The same for VEX moves that require `align` (16 or 32) bytes.
+-void CheckAligned(Ctx& c, uint64_t a, uint64_t va, unsigned align);
++inline void CheckAligned(Ctx&, uint64_t a, uint64_t va, unsigned align) {
++  if (__builtin_expect((a & (align - 1)) != 0, 0)) CheckAlignedFail(a, va, align);
++}
+ 
+ // ---- floating point ---------------------------------------------------
+ enum Op : uint8_t { kAdd, kSub, kMul, kDiv };
+ 
+ // d = d op s, lane-wise: `lanes` lanes of double (dbl) or float. Scalar
+ // forms pass lanes = 1 and keep the upper lanes of d.
+-void Arith(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s,
+-           uint64_t va);
++namespace detail {
++void ArithSoft(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
++void CmpSoft(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred, uint64_t va);
++int ComiSoft(Ctx& c, bool dbl, bool ordered, const Xmm& a, const Xmm& b, uint64_t va);
++void SqrtSoft(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
++void MinMaxSoft(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
++uint32_t CvtToI32Soft(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va);
++uint64_t CvtToI64Soft(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va);
++void CvtFloatSoft(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
++void CvtIntToFSoft(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va);
++void CvtToDqSoft(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va);
++void Cvtdq2psSoft(Ctx& c, Xmm& d, const Xmm& s, uint64_t va);
++
++#ifdef RECOMP_FAST_FP
++// Default MXCSR: round-to-nearest-even (RC=00), all exceptions masked (0x1F80),
++// DAZ=0, FTZ=0. When active, native IEEE-754 hardware FP matches x86/ARM64.
++inline bool FastMxcsr(const Ctx& c) {
++  return __builtin_expect((c.mxcsr & 0xFFC0u) == 0x1F80u, 1);
++}
++template <typename T>
++inline T FastArithOp(Op op, T a, T b) {
++  switch (op) {
++    case kAdd: return a + b;
++    case kSub: return a - b;
++    case kMul: return a * b;
++    default: return a / b;
++  }
++}
++template <typename T>
++inline bool FastCmpPred(T a, T b, uint8_t pred) {
++  static constexpr bool kUnord[16] = {false, false, false, true, true, true, true, false,
++                                      true, true, true, false, false, false, false, true};
++  const int p = pred & 15;
++  if (std::isnan(a) || std::isnan(b)) return kUnord[p];
++  switch (p) {
++    case 0: case 8: return a == b;
++    case 1: case 9: return a < b;
++    case 2: case 10: return a <= b;
++    case 3: case 11: return false;
++    case 4: case 12: return a != b;
++    case 5: case 13: return !(a < b);
++    case 6: case 14: return !(a <= b);
++    default: return true;
++  }
++}
++inline int32_t FastRoundToI32(double v, bool truncate) {
++  double r = truncate ? std::trunc(v) : std::rint(v);
++  if (r >= -2147483648.0 && r <= 2147483647.0) return static_cast<int32_t>(r);
++  return static_cast<int32_t>(0x80000000u);
++}
++inline int64_t FastRoundToI64(double v, bool truncate) {
++  double r = truncate ? std::trunc(v) : std::rint(v);
++  if (r >= -9223372036854775808.0 && r < 9223372036854775808.0) return static_cast<int64_t>(r);
++  return static_cast<int64_t>(0x8000000000000000ull);
++}
++#endif
++}  // namespace detail
++
++inline void Arith(Ctx& c, Op op, bool dbl, int lanes, Xmm& d, const Xmm& s,
++                  uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl) {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<double>(d, i, detail::FastArithOp(op, Lane<double>(d, i), Lane<double>(s, i)));
++    } else {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<float>(d, i, detail::FastArithOp(op, Lane<float>(d, i), Lane<float>(s, i)));
++    }
++    return;
++  }
++#endif
++  detail::ArithSoft(c, op, dbl, lanes, d, s, va);
++}
++
++inline void Cmp(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred,
++                uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl) {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<uint64_t>(d, i, detail::FastCmpPred(Lane<double>(d, i), Lane<double>(s, i), pred) ? ~0ull : 0ull);
++    } else {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<uint32_t>(d, i, detail::FastCmpPred(Lane<float>(d, i), Lane<float>(s, i), pred) ? ~0u : 0u);
++    }
++    return;
++  }
++#endif
++  detail::CmpSoft(c, dbl, lanes, d, s, pred, va);
++}
++
++inline int Comi(Ctx& c, bool dbl, bool ordered, const Xmm& a, const Xmm& b,
++                uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl) {
++      double x = Lane<double>(a, 0), y = Lane<double>(b, 0);
++      return x > y ? 0 : x < y ? 1 : x == y ? 2 : 3;
++    } else {
++      float x = Lane<float>(a, 0), y = Lane<float>(b, 0);
++      return x > y ? 0 : x < y ? 1 : x == y ? 2 : 3;
++    }
++  }
++#endif
++  return detail::ComiSoft(c, dbl, ordered, a, b, va);
++}
++
++inline void Sqrt(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl) {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<double>(d, i, std::sqrt(Lane<double>(s, i)));
++    } else {
++      for (int i = 0; i < lanes; ++i)
++        SetLane<float>(d, i, std::sqrt(Lane<float>(s, i)));
++    }
++    return;
++  }
++#endif
++  detail::SqrtSoft(c, dbl, lanes, d, s, va);
++}
++
++inline void MinMax(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s,
++                   uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl) {
++      for (int i = 0; i < lanes; ++i) {
++        double x = Lane<double>(d, i), y = Lane<double>(s, i);
++        SetLane<double>(d, i, max ? ((x > y) ? x : y) : ((x < y) ? x : y));
++      }
++    } else {
++      for (int i = 0; i < lanes; ++i) {
++        float x = Lane<float>(d, i), y = Lane<float>(s, i);
++        SetLane<float>(d, i, max ? ((x > y) ? x : y) : ((x < y) ? x : y));
++      }
++    }
++    return;
++  }
++#endif
++  detail::MinMaxSoft(c, max, dbl, lanes, d, s, va);
++}
++
++inline uint32_t CvtToI32(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    double v = dbl ? Lane<double>(s, 0) : double(Lane<float>(s, 0));
++    return uint32_t(detail::FastRoundToI32(v, truncate));
++  }
++#endif
++  return detail::CvtToI32Soft(c, dbl, s, truncate, va);
++}
++
++inline uint64_t CvtToI64(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    double v = dbl ? Lane<double>(s, 0) : double(Lane<float>(s, 0));
++    return uint64_t(detail::FastRoundToI64(v, truncate));
++  }
++#endif
++  return detail::CvtToI64Soft(c, dbl, s, truncate, va);
++}
++
++inline void CvtFloat(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (to_dbl) {
++      double tmp[2];
++      for (int i = 0; i < lanes; ++i) tmp[i] = double(Lane<float>(s, i));
++      for (int i = 0; i < lanes; ++i) SetLane<double>(d, i, tmp[i]);
++    } else {
++      float tmp[2];
++      for (int i = 0; i < lanes; ++i) tmp[i] = float(Lane<double>(s, i));
++      for (int i = 0; i < lanes; ++i) SetLane<float>(d, i, tmp[i]);
++      if (lanes == 2) SetLane<uint64_t>(d, 1, 0);
++    }
++    return;
++  }
++#endif
++  detail::CvtFloatSoft(c, to_dbl, lanes, d, s, va);
++}
++
++inline void CvtIntToF(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    if (dbl)
++      SetLane<double>(d, 0, src64 ? double(int64_t(v)) : double(int32_t(v)));
++    else
++      SetLane<float>(d, 0, src64 ? float(int64_t(v)) : float(int32_t(v)));
++    return;
++  }
++#endif
++  detail::CvtIntToFSoft(c, dbl, src64, v, d, va);
++}
++
++inline void CvtToDq(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    Xmm r{};
++    const int n = dbl ? 2 : 4;
++    for (int i = 0; i < n; ++i) {
++      double v = dbl ? Lane<double>(s, i) : double(Lane<float>(s, i));
++      SetLane<int32_t>(r, i, detail::FastRoundToI32(v, truncate));
++    }
++    d = r;
++    return;
++  }
++#endif
++  detail::CvtToDqSoft(c, dbl, truncate, d, s, va);
++}
++
++inline void Cvtdq2ps(Ctx& c, Xmm& d, const Xmm& s, uint64_t va) {
++#ifdef RECOMP_FAST_FP
++  if (detail::FastMxcsr(c)) {
++    Xmm r;
++    for (int i = 0; i < 4; ++i) SetLane<float>(r, i, float(Lane<int32_t>(s, i)));
++    d = r;
++    return;
++  }
++#endif
++  detail::Cvtdq2psSoft(c, d, s, va);
++}
+ 
+ // CMPPS/PD/SS/SD: each lane of d becomes all ones if `d pred s` holds,
+ // else zero. pred is AVX's 5-bit predicate (0 EQ_OQ, 1 LT_OS, 2 LE_OS,
+ // 3 UNORD_Q, 4 NEQ_UQ, 5 NLT_US, 6 NLE_US, 7 ORD_Q, 8 EQ_UQ, ...
+ // 15 TRUE_UQ; 16-31 the same with signalling flipped); legacy SSE passes
+ // imm8 & 7.
+-void Cmp(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint8_t pred,
+-         uint64_t va);
+ 
+ // (U)COMISS/SD of the low lanes: 0 greater, 1 less, 2 equal, 3 unordered
+ // (the caller sets ZF/PF/CF). `ordered` = COMIS (invalid on QNaN too).
+-int Comi(Ctx& c, bool dbl, bool ordered, const Xmm& a, const Xmm& b,
+-         uint64_t va);
+ 
+ // SQRTSD/SQRTSS/SQRTPD/SQRTPS: d = sqrt(s), lane-wise; scalar forms keep
+ // the upper lanes of d.
+-void Sqrt(Ctx& c, bool dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
+ 
+ // RSQRTPS: d = 1/sqrt(s) in all four float lanes (see above). No flags:
+ // ±0 and denormals give ±inf, negative values the default NaN, +inf +0,
+@@ -87,33 +310,26 @@ void Rsqrt(Xmm& d, const Xmm& s);
+ uint32_t RsqrtLane(uint32_t x);
+ 
+ // CVTSI2SD: the low lane of d = (double)v (always exact).
+-void Cvtsi2sd(Xmm& d, int32_t v);
++inline void Cvtsi2sd(Xmm& d, int32_t v) { SetLane<double>(d, 0, double(v)); }
+ 
+ // CVT(T)SS2SI / CVT(T)SD2SI of the low lane of s.
+-uint32_t CvtToI32(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va);
+ 
+ // CVT(T)SS2SI / CVT(T)SD2SI to a 64-bit register.
+-uint64_t CvtToI64(Ctx& c, bool dbl, const Xmm& s, bool truncate, uint64_t va);
+ 
+ // MINSS/SD/PS/PD (max = false) and MAXSS/SD/PS/PD, lane-wise: d op s ? d : s.
+ // A NaN in either operand (invalid, quiet ones too) or equal values,
+ // zeros of either sign included, give s. Scalar forms keep d's upper lanes.
+-void MinMax(Ctx& c, bool max, bool dbl, int lanes, Xmm& d, const Xmm& s,
+-            uint64_t va);
+ 
+ // CVTSS2SD / CVTPS2PD (to_dbl, 1 or 2 lanes) and CVTSD2SS / CVTPD2PS.
+ // Scalar forms keep d's other lanes; CVTPD2PS zeroes its upper half.
+-void CvtFloat(Ctx& c, bool to_dbl, int lanes, Xmm& d, const Xmm& s, uint64_t va);
+ 
+ // CVTSI2SS / CVTSI2SD of a 32-bit or 64-bit (src64) integer into the low
+ // lane, rounded by MXCSR (only int64 -> double and int -> float can be
+ // inexact).
+-void CvtIntToF(Ctx& c, bool dbl, bool src64, uint64_t v, Xmm& d, uint64_t va);
+ 
+ // CVTTPS2DQ / CVTPS2DQ (truncate false) and CVTTPD2DQ / CVTPD2DQ (dbl,
+ // two lanes into the low half, the upper one zeroed): float lanes to
+ // int32, 0x80000000 for NaN and out of range (invalid).
+-void CvtToDq(Ctx& c, bool dbl, bool truncate, Xmm& d, const Xmm& s, uint64_t va);
+ 
+ // F16C: VCVTPH2PS, four half lanes of s from 16-bit lane `from` (0 or 4)
+ // into d's four floats; VCVTPS2PH, s's four floats into d's 16-bit lanes
+@@ -152,7 +368,6 @@ inline void RsqrtSs(Xmm& d, const Xmm& s) {
+ }
+ 
+ // CVTDQ2PS: four int32 lanes to float, rounded by MXCSR.
+-void Cvtdq2ps(Ctx& c, Xmm& d, const Xmm& s, uint64_t va);
+ 
+ // CVTDQ2PD: the two low int32 lanes of s as doubles (always exact).
+ inline Xmm Cvtdq2pd(const Xmm& s) {
