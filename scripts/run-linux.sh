@@ -24,6 +24,8 @@ Options:
   --max-frames <N>      Exit cleanly after presenting N frames
   --single-pad          Cap XInput to 1 gamepad (duplicate-player guard)
   --force-audio         Override muted/0.0 startup FMOD mixer buses
+  --profile             Print 60-frame timing breakdown (sim vs bridge vs present)
+  --verbose-shaders     Print per-shader D3DCompile/vkd3d diagnostics at startup
   -h, --help            Show this help message
 EOF
 }
@@ -36,6 +38,8 @@ DUMP_BMP=""
 MAX_FRAMES=""
 SINGLE_PAD=0
 FORCE_AUDIO=0
+PROFILE=0
+VERBOSE_SHADERS=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -49,6 +53,8 @@ while [[ $# -gt 0 ]]; do
     --max-frames) MAX_FRAMES="$2"; shift 2 ;;
     --single-pad) SINGLE_PAD=1; shift ;;
     --force-audio) FORCE_AUDIO=1; shift ;;
+    --profile) PROFILE=1; shift ;;
+    --verbose-shaders) VERBOSE_SHADERS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; EXTRA_ARGS+=("$@"); break ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -187,6 +193,17 @@ fi
 [[ -n "$MAX_FRAMES" ]] && DOCKER_ARGS+=(-e "SPEL2_MAX_FRAMES=$MAX_FRAMES")
 [[ "$SINGLE_PAD" -eq 1 ]] && DOCKER_ARGS+=(-e "SPEL2_SINGLE_PAD=1")
 [[ "$FORCE_AUDIO" -eq 1 ]] && DOCKER_ARGS+=(-e "SPEL2_FORCE_AUDIO=1")
+if [[ "$PROFILE" -eq 1 ]]; then
+  DOCKER_ARGS+=(-e "SPEL2_PROFILE=1")
+elif [[ -n "${SPEL2_PROFILE:-}" ]]; then
+  DOCKER_ARGS+=(-e "SPEL2_PROFILE=$SPEL2_PROFILE")
+fi
+if [[ "$VERBOSE_SHADERS" -eq 1 ]] || [[ "${SPEL2_VERBOSE_SHADERS:-0}" != "0" ]]; then
+  DOCKER_ARGS+=(-e "SPEL2_VERBOSE_SHADERS=1")
+else
+  DOCKER_ARGS+=(-e "VKD3D_SHADER_DEBUG=none")
+fi
+[[ -n "${DXVK_HUD:-}" ]] && DOCKER_ARGS+=(-e "DXVK_HUD=$DXVK_HUD")
 
 exec docker "${DOCKER_ARGS[@]}" spel2-recomp-dev:local \
   ./build/dev/spel2_recomp --game-dir /input/spelunky2 "${EXTRA_ARGS[@]}"

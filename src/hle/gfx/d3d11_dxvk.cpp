@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -217,6 +219,7 @@ enum class ComKind {
 struct MappedShadow {
   gaddr guest_buf = 0;
   size_t size = 0;
+  size_t mapped_bytes = 0;
   D3D11_MAP map_type = D3D11_MAP_WRITE_DISCARD;
   void* host_ptr = nullptr;
   uint32_t row_pitch = 0;
@@ -229,16 +232,38 @@ struct ComEntry {
   ComKind kind = ComKind::Unknown;
   gaddr guest = 0;
   uint32_t obj_id = 0;
+  // Cached resource metadata so Map skips virtual GetType()/GetDesc().
+  uint64_t cached_byte_width = 0;
+  uint32_t cached_height = 0;
+  uint32_t cached_depth = 0;
+  uint32_t cached_mips = 1;
   // For D3dBlob: guest-owned buffer holding DXBC or error text.
   gaddr blob_buf = 0;
   size_t blob_size = 0;
   uint32_t blob_refs = 1;
-  // For Map/Unmap shadow buffers (only used on resources).
+  // Inline fast slot for subresource 0; map only used for sub != 0.
+  MappedShadow shadow0;
   std::unordered_map<uint32_t, MappedShadow> shadows;
 };
 
+struct GuestComHeader {
+  gaddr vtbl;            // +0x00
+  uint64_t magic;        // +0x08 (kComMagic)
+  uintptr_t native_ptr;  // +0x10 (direct host IUnknown*, 0 for D3dBlob)
+  uintptr_t entry_ptr;   // +0x18 (stable ComEntry* owned by g_by_guest)
+  uint32_t obj_id;       // +0x20
+  uint32_t kind;         // +0x24
+  uint64_t _pad;         // +0x28
+};
+static_assert(sizeof(GuestComHeader) == 48);
+static_assert(offsetof(GuestComHeader, magic) == 0x08);
+static_assert(offsetof(GuestComHeader, native_ptr) == 0x10);
+static_assert(offsetof(GuestComHeader, entry_ptr) == 0x18);
+static_assert(offsetof(GuestComHeader, obj_id) == 0x20);
+static_assert(offsetof(GuestComHeader, kind) == 0x24);
+
 std::recursive_mutex g_mu;
-std::unordered_map<gaddr, ComEntry> g_by_guest;
+std::unordered_map<gaddr, std::unique_ptr<ComEntry>> g_by_guest;
 // Cache (native_ptr, kind) -> guest wrapper so repeated GetDevice/GetResource
 // calls return stable wrapper pointers.
 std::unordered_map<uint64_t, gaddr> g_by_native;
@@ -246,6 +271,71 @@ std::unordered_map<uint64_t, gaddr> g_by_native;
 inline uint64_t NativeKey(IUnknown* p, ComKind k) {
   return uint64_t(reinterpret_cast<uintptr_t>(p)) ^ (uint64_t(k) * 0x9E3779B97F4A7C15ull);
 }
+
+// ---- Lightweight per-frame profiler (SPEL2_PROFILE=1) -----------------------
+
+inline bool ProfileEnabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SPEL2_PROFILE");
+    return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return enabled;
+}
+
+inline bool VerboseShaders() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SPEL2_VERBOSE_SHADERS");
+    return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return enabled;
+}
+
+inline uint64_t NowNs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+}
+
+std::atomic<uint64_t> g_prof_bridge_ns{0};
+std::atomic<uint64_t> g_prof_map_ns{0};
+std::atomic<uint64_t> g_prof_map_bytes{0};
+std::atomic<uint64_t> g_prof_map_calls{0};
+std::atomic<uint64_t> g_prof_draw_calls{0};
+uint64_t g_prof_win_start_ns = 0;
+uint64_t g_prof_win_present_ns = 0;
+uint64_t g_prof_win_frames = 0;
+
+struct ProfileScope {
+  std::atomic<uint64_t>* acc = nullptr;
+  uint64_t t0 = 0;
+  explicit ProfileScope(std::atomic<uint64_t>& target) {
+    if (ProfileEnabled()) {
+      acc = &target;
+      t0 = NowNs();
+    }
+  }
+  ~ProfileScope() {
+    if (acc) acc->fetch_add(NowNs() - t0, std::memory_order_relaxed);
+  }
+};
+
+struct MapProfileScope {
+  bool active = false;
+  uint64_t t0 = 0;
+  MapProfileScope() {
+    if (ProfileEnabled()) {
+      active = true;
+      t0 = NowNs();
+    }
+  }
+  ~MapProfileScope() {
+    if (active) {
+      uint64_t dt = NowNs() - t0;
+      g_prof_bridge_ns.fetch_add(dt, std::memory_order_relaxed);
+      g_prof_map_ns.fetch_add(dt, std::memory_order_relaxed);
+    }
+  }
+};
 
 std::atomic<uint64_t> g_frame_count{0};
 uint64_t MaxFrames() {
@@ -354,11 +444,15 @@ void RecordFrameEvent(const std::string& json_obj) {
   if (!g_manifest_written) g_frame_events.push_back(json_obj);
 }
 
+inline bool ReadComHeader(gaddr guest, GuestComHeader& hdr) {
+  if (!guest) return false;
+  std::memcpy(&hdr, GPtr(guest), sizeof(hdr));
+  return hdr.magic == kComMagic;
+}
+
 uint32_t ObjId(gaddr guest) {
-  if (!guest) return 0;
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(guest);
-  return it != g_by_guest.end() ? it->second.obj_id : 0;
+  GuestComHeader hdr{};
+  return ReadComHeader(guest, hdr) ? hdr.obj_id : 0;
 }
 
 std::string ObjIdArrayJson(gaddr guest_arr, uint32_t count) {
@@ -557,14 +651,20 @@ gaddr WrapCom(IUnknown* native, ComKind kind) {
     // Caller already gave us a ref via Create*/Get*/QueryInterface; keep wrapper alive.
     return it->second;
   }
-  gaddr obj = HeapAllocProcess(16, true);
-  Wr64(obj, VtblFor(kind));
-  Wr64(obj + 8, kComMagic);
-  ComEntry e;
-  e.native = native;
-  e.kind = kind;
-  e.guest = obj;
-  e.obj_id = g_next_obj_id++;
+  gaddr obj = HeapAllocProcess(sizeof(GuestComHeader), true);
+  auto e = std::make_unique<ComEntry>();
+  e->native = native;
+  e->kind = kind;
+  e->guest = obj;
+  e->obj_id = g_next_obj_id++;
+  GuestComHeader hdr{};
+  hdr.vtbl = VtblFor(kind);
+  hdr.magic = kComMagic;
+  hdr.native_ptr = reinterpret_cast<uintptr_t>(native);
+  hdr.entry_ptr = reinterpret_cast<uintptr_t>(e.get());
+  hdr.obj_id = e->obj_id;
+  hdr.kind = uint32_t(kind);
+  std::memcpy(GPtr(obj), &hdr, sizeof(hdr));
   g_by_guest.emplace(obj, std::move(e));
   g_by_native[key] = obj;
   return obj;
@@ -573,41 +673,56 @@ gaddr WrapCom(IUnknown* native, ComKind kind) {
 gaddr WrapBlob(const void* data, size_t size) {
   gaddr buf = HeapAllocProcess(size ? size : 1, false);
   if (data && size) std::memcpy(GPtr(buf), data, size);
-  gaddr obj = HeapAllocProcess(16, true);
-  Wr64(obj, VtblFor(ComKind::D3dBlob));
-  Wr64(obj + 8, kComMagic);
-  ComEntry e;
-  e.kind = ComKind::D3dBlob;
-  e.guest = obj;
-  e.blob_buf = buf;
-  e.blob_size = size;
-  e.blob_refs = 1;
+  gaddr obj = HeapAllocProcess(sizeof(GuestComHeader), true);
+  auto e = std::make_unique<ComEntry>();
+  e->kind = ComKind::D3dBlob;
+  e->guest = obj;
+  e->blob_buf = buf;
+  e->blob_size = size;
+  e->blob_refs = 1;
+  GuestComHeader hdr{};
+  hdr.vtbl = VtblFor(ComKind::D3dBlob);
+  hdr.magic = kComMagic;
+  hdr.native_ptr = 0;
+  hdr.entry_ptr = reinterpret_cast<uintptr_t>(e.get());
+  hdr.obj_id = 0;
+  hdr.kind = uint32_t(ComKind::D3dBlob);
+  std::memcpy(GPtr(obj), &hdr, sizeof(hdr));
   std::lock_guard<std::recursive_mutex> l(g_mu);
   g_by_guest.emplace(obj, std::move(e));
   return obj;
 }
 
 template <typename T>
-T* Unwrap(gaddr guest) {
-  if (!guest) return nullptr;
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(guest);
-  if (it == g_by_guest.end()) return nullptr;
-  return static_cast<T*>(it->second.native);
+inline T* Unwrap(gaddr guest) {
+  GuestComHeader hdr{};
+  if (!ReadComHeader(guest, hdr)) return nullptr;
+  return reinterpret_cast<T*>(hdr.native_ptr);
 }
 
-ComEntry* LookupEntry(gaddr guest) {
-  if (!guest) return nullptr;
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(guest);
-  return it != g_by_guest.end() ? &it->second : nullptr;
+inline ComEntry* EntryFast(gaddr guest) {
+  GuestComHeader hdr{};
+  if (!ReadComHeader(guest, hdr)) return nullptr;
+  return reinterpret_cast<ComEntry*>(hdr.entry_ptr);
 }
 
 void FreeEntryShadows(ComEntry& e) {
+  if (e.shadow0.guest_buf) {
+    HeapFreeProcess(e.shadow0.guest_buf);
+    e.shadow0.guest_buf = 0;
+    e.shadow0.size = 0;
+    e.shadow0.mapped_bytes = 0;
+    e.shadow0.active = false;
+  }
   for (auto& [sub, sh] : e.shadows) {
     if (sh.guest_buf) HeapFreeProcess(sh.guest_buf);
   }
   e.shadows.clear();
+}
+
+inline void ClearGuestComHeader(gaddr self) {
+  GuestComHeader zero{};
+  std::memcpy(GPtr(self), &zero, sizeof(zero));
 }
 
 // ---- Common IUnknown --------------------------------------------------------
@@ -623,7 +738,7 @@ HLE64(kD3d11Dll, __com_qi, kCdecl) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   auto it = g_by_guest.find(self);
   if (it == g_by_guest.end()) return kENoInterface;
-  ComEntry& e = it->second;
+  ComEntry& e = *it->second;
   WinGuid wg = ReadWinGuid(riid_va);
 
   constexpr GUID kIUnknown = {0x00000000u, 0x0000u, 0x0000u, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
@@ -679,11 +794,13 @@ HLE64(kD3d11Dll, __com_qi, kCdecl) {
 }
 
 HLE64(kD3d11Dll, __com_addref, kCdecl) {
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(Arg(c, 0));
-  if (it == g_by_guest.end()) return 0;
-  if (it->second.kind == ComKind::D3dBlob) return ++it->second.blob_refs;
-  return it->second.native->AddRef();
+  ComEntry* e = EntryFast(Arg(c, 0));
+  if (!e) return 0;
+  if (e->kind == ComKind::D3dBlob) {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    return ++e->blob_refs;
+  }
+  return e->native->AddRef();
 }
 
 HLE64(kD3d11Dll, __com_release, kCdecl) {
@@ -691,26 +808,25 @@ HLE64(kD3d11Dll, __com_release, kCdecl) {
   std::lock_guard<std::recursive_mutex> l(g_mu);
   auto it = g_by_guest.find(self);
   if (it == g_by_guest.end()) return 0;
-  if (it->second.kind == ComKind::D3dBlob) {
-    uint32_t left = --it->second.blob_refs;
+  ComEntry& e = *it->second;
+  if (e.kind == ComKind::D3dBlob) {
+    uint32_t left = --e.blob_refs;
     if (left == 0) {
-      if (it->second.blob_buf) HeapFreeProcess(it->second.blob_buf);
+      if (e.blob_buf) HeapFreeProcess(e.blob_buf);
       g_by_guest.erase(it);
-      Wr64(self, 0);
-      Wr64(self + 8, 0);
+      ClearGuestComHeader(self);
       HeapFreeProcess(self);
     }
     return left;
   }
-  IUnknown* native = it->second.native;
-  ComKind kind = it->second.kind;
+  IUnknown* native = e.native;
+  ComKind kind = e.kind;
   ULONG left = native->Release();
   if (left == 0) {
-    FreeEntryShadows(it->second);
+    FreeEntryShadows(e);
     g_by_native.erase(NativeKey(native, kind));
     g_by_guest.erase(it);
-    Wr64(self, 0);
-    Wr64(self + 8, 0);
+    ClearGuestComHeader(self);
     HeapFreeProcess(self);
   }
   return uint32_t(left);
@@ -719,15 +835,13 @@ HLE64(kD3d11Dll, __com_release, kCdecl) {
 // ---- ID3D10Blob -------------------------------------------------------------
 
 HLE64(kD3d11Dll, __blob_get_ptr, kCdecl) {
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(Arg(c, 0));
-  return it != g_by_guest.end() ? it->second.blob_buf : 0;
+  ComEntry* e = EntryFast(Arg(c, 0));
+  return e ? e->blob_buf : 0;
 }
 
 HLE64(kD3d11Dll, __blob_get_size, kCdecl) {
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(Arg(c, 0));
-  return it != g_by_guest.end() ? uint64_t(it->second.blob_size) : 0;
+  ComEntry* e = EntryFast(Arg(c, 0));
+  return e ? uint64_t(e->blob_size) : 0;
 }
 
 // ---- Helpers for DXGI / D3D11 struct marshaling -----------------------------
@@ -963,7 +1077,33 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
   if (DumpBmpPath() && upcoming == ManifestTargetFrame()) {
     DumpBackbufferBmp(sc, upcoming);
   }
+  uint64_t present_t0 = ProfileEnabled() ? NowNs() : 0;
   HRESULT hr = sc->Present(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+  if (ProfileEnabled()) {
+    uint64_t present_t1 = NowNs();
+    if (g_prof_win_start_ns == 0) g_prof_win_start_ns = present_t0;
+    g_prof_win_present_ns += (present_t1 - present_t0);
+    if (++g_prof_win_frames == 60) {
+      double inv = 1.0 / double(g_prof_win_frames);
+      double total_ms = double(present_t1 - g_prof_win_start_ns) * 1e-6;
+      double frame_ms = total_ms * inv;
+      double fps = frame_ms > 0.0 ? (1000.0 / frame_ms) : 0.0;
+      double bridge_ms = double(g_prof_bridge_ns.exchange(0, std::memory_order_relaxed)) * 1e-6 * inv;
+      double map_ms = double(g_prof_map_ns.exchange(0, std::memory_order_relaxed)) * 1e-6 * inv;
+      double present_ms = double(g_prof_win_present_ns) * 1e-6 * inv;
+      double sim_ms = frame_ms - bridge_ms - present_ms;
+      double map_kb = double(g_prof_map_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0 * inv;
+      double map_calls = double(g_prof_map_calls.exchange(0, std::memory_order_relaxed)) * inv;
+      double draw_calls = double(g_prof_draw_calls.exchange(0, std::memory_order_relaxed)) * inv;
+      std::fprintf(stderr,
+                   "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f)\n",
+                   fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                   present_ms, draw_calls);
+      g_prof_win_start_ns = present_t1;
+      g_prof_win_present_ns = 0;
+      g_prof_win_frames = 0;
+    }
+  }
   uint64_t n = ++g_frame_count;
   if (ManifestActive() && n == ManifestTargetFrame()) {
     WriteManifest(n);
@@ -1207,6 +1347,9 @@ HLE64(kD3d11Dll, __d3d_dev_create_buffer, kCdecl) {
   HRESULT hr = dev->CreateBuffer(desc, pinit, ppv ? &buf : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && buf) ? WrapCom(buf, ComKind::D3dBuffer) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) e->cached_byte_width = desc->ByteWidth;
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateBuffer");
@@ -1267,6 +1410,12 @@ HLE64(kD3d11Dll, __d3d_dev_create_tex2d, kCdecl) {
   HRESULT hr = dev->CreateTexture2D(desc, data_va ? init.data() : nullptr, ppv ? &tex : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture2D) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->cached_height = desc->Height;
+        e->cached_mips = desc->MipLevels ? desc->MipLevels : 1;
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateTexture2D");
@@ -1299,7 +1448,16 @@ HLE64(kD3d11Dll, __d3d_dev_create_tex3d, kCdecl) {
   }
   ID3D11Texture3D* tex = nullptr;
   HRESULT hr = dev->CreateTexture3D(desc, data_va ? init.data() : nullptr, ppv ? &tex : nullptr);
-  if (ppv) Wr64(ppv, (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture3D) : 0);
+  if (ppv) {
+    gaddr w = (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture3D) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->cached_depth = desc->Depth;
+        e->cached_mips = desc->MipLevels ? desc->MipLevels : 1;
+      }
+    }
+    Wr64(ppv, w);
+  }
   return uint32_t(hr);
 }
 
@@ -1664,18 +1822,44 @@ HLE64(kD3d11Dll, __d3d_dev_get_imm_ctx, kCdecl) {
 
 // ---- ID3D11DeviceContext ----------------------------------------------------
 
-template <typename T>
-void UnwrapArray(gaddr guest_arr, uint32_t count, std::vector<T*>& out) {
-  out.assign(count, nullptr);
-  if (!guest_arr) return;
-  for (uint32_t i = 0; i < count; ++i) {
-    gaddr p = Rd64(guest_arr + uint64_t(i) * 8);
-    if (p) out[i] = Unwrap<T>(p);
-  }
-}
+template <typename T, size_t N = 16>
+struct SmallUnwrap {
+  T* inline_buf[N];
+  std::vector<T*> heap_buf;
+  T** data = nullptr;
 
-size_t ShadowSizeFor(ID3D11Resource* res, uint32_t subresource,
+  SmallUnwrap(gaddr guest_arr, uint32_t count) {
+    if (!guest_arr || count == 0) return;
+    if (count <= N) {
+      data = inline_buf;
+    } else {
+      heap_buf.resize(count);
+      data = heap_buf.data();
+    }
+    const uint8_t* p = GPtr(guest_arr);
+    for (uint32_t i = 0; i < count; ++i) {
+      gaddr elem = 0;
+      std::memcpy(&elem, p + uint64_t(i) * 8, 8);
+      data[i] = elem ? Unwrap<T>(elem) : nullptr;
+    }
+  }
+};
+
+size_t ShadowSizeFor(const ComEntry& e, ID3D11Resource* res, uint32_t subresource,
                      const D3D11_MAPPED_SUBRESOURCE& m) {
+  if (e.kind == ComKind::D3dBuffer && e.cached_byte_width) {
+    return size_t(e.cached_byte_width);
+  }
+  if (e.kind == ComKind::D3dTexture2D && e.cached_height) {
+    uint32_t mip = e.cached_mips ? (subresource % e.cached_mips) : 0;
+    uint32_t h = std::max(1u, e.cached_height >> mip);
+    return size_t(m.RowPitch) * h;
+  }
+  if (e.kind == ComKind::D3dTexture3D && e.cached_depth) {
+    uint32_t mip = e.cached_mips ? (subresource % e.cached_mips) : 0;
+    uint32_t depth = std::max(1u, e.cached_depth >> mip);
+    return size_t(m.DepthPitch) * depth;
+  }
   D3D11_RESOURCE_DIMENSION dim{};
   res->GetType(&dim);
   if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
@@ -1704,6 +1888,7 @@ size_t ShadowSizeFor(ID3D11Resource* res, uint32_t subresource,
 }
 
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_cb, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::VSSetConstantBuffers");
@@ -1713,13 +1898,12 @@ HLE64(kD3d11Dll, __d3d_ctx_vs_set_cb, kCdecl) {
        << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11Buffer*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->VSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                            Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11Buffer> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->VSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_srv, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::PSSetShaderResources");
@@ -1729,13 +1913,12 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_srv, kCdecl) {
        << ",\"srvs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11ShaderResourceView*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->PSSetShaderResources(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                            Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11ShaderResourceView> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->PSSetShaderResources(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_shader, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::PSSetShader");
@@ -1746,6 +1929,7 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_shader, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_samp, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::PSSetSamplers");
@@ -1755,13 +1939,12 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_samp, kCdecl) {
        << ",\"samplers\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11SamplerState*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->PSSetSamplers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                     Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11SamplerState> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->PSSetSamplers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_shader, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::VSSetShader");
@@ -1772,8 +1955,10 @@ HLE64(kD3d11Dll, __d3d_ctx_vs_set_shader, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_indexed, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexed");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -1787,8 +1972,10 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::Draw");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -1802,6 +1989,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw, kCdecl) {
 }
 
 HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
+  MapProfileScope prof;
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   gaddr res_guest = Arg(c, 1);
   uint32_t sub = uint32_t(Arg(c, 2));
@@ -1809,8 +1997,9 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
   uint32_t map_flags = uint32_t(Arg(c, 4));
   gaddr out_va = Arg(c, 5);
   if (!ctx || !res_guest || !out_va) return kEInvalidArg;
-  auto* res = Unwrap<ID3D11Resource>(res_guest);
-  if (!res) return kEInvalidArg;
+  ComEntry* e = EntryFast(res_guest);
+  if (!e || !e->native) return kEInvalidArg;
+  auto* res = static_cast<ID3D11Resource*>(e->native);
 
   D3D11_MAPPED_SUBRESOURCE m{};
   HRESULT hr = ctx->Map(res, sub, map_type, map_flags, &m);
@@ -1818,53 +2007,68 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
   RecordMethod("ID3D11DeviceContext::Map");
   if (RecordingFrame()) {
     std::ostringstream os;
-    os << "{\"op\":\"Map\",\"res\":" << ObjId(res_guest) << ",\"sub\":" << sub
+    os << "{\"op\":\"Map\",\"res\":" << e->obj_id << ",\"sub\":" << sub
        << ",\"type\":" << uint32_t(map_type) << "}";
     RecordFrameEvent(os.str());
   }
 
-  size_t sz = ShadowSizeFor(res, sub, m);
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(res_guest);
-  if (it == g_by_guest.end()) return kEInvalidArg;
-  MappedShadow& sh = it->second.shadows[sub];
-  if (!sh.guest_buf || sh.size < sz) {
-    if (sh.guest_buf) HeapFreeProcess(sh.guest_buf);
-    sh.guest_buf = HeapAllocProcess(sz ? sz : 16, false);
-    sh.size = sz ? sz : 16;
+  size_t sz = ShadowSizeFor(*e, res, sub, m);
+  if (ProfileEnabled()) {
+    g_prof_map_calls.fetch_add(1, std::memory_order_relaxed);
+    g_prof_map_bytes.fetch_add(uint64_t(sz), std::memory_order_relaxed);
   }
-  sh.map_type = map_type;
-  sh.host_ptr = m.pData;
-  sh.row_pitch = m.RowPitch;
-  sh.depth_pitch = m.DepthPitch;
-  sh.active = true;
-
-  if (m.pData && sz &&
-      (map_type == D3D11_MAP_READ || map_type == D3D11_MAP_READ_WRITE)) {
-    std::memcpy(GPtr(sh.guest_buf), m.pData, sz);
+  auto fill_shadow = [&](MappedShadow& sh) {
+    if (!sh.guest_buf || sh.size < sz) {
+      if (sh.guest_buf) HeapFreeProcess(sh.guest_buf);
+      sh.guest_buf = HeapAllocProcess(sz ? sz : 16, false);
+      sh.size = sz ? sz : 16;
+    }
+    sh.mapped_bytes = sz;
+    sh.map_type = map_type;
+    sh.host_ptr = m.pData;
+    sh.row_pitch = m.RowPitch;
+    sh.depth_pitch = m.DepthPitch;
+    sh.active = true;
+    if (m.pData && sz &&
+        (map_type == D3D11_MAP_READ || map_type == D3D11_MAP_READ_WRITE)) {
+      std::memcpy(GPtr(sh.guest_buf), m.pData, sz);
+    }
+    WinD3d11MappedSubresource wm{sh.guest_buf, m.RowPitch, m.DepthPitch};
+    std::memcpy(GPtr(out_va), &wm, sizeof(wm));
+  };
+  if (sub == 0) {
+    fill_shadow(e->shadow0);
+  } else {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    fill_shadow(e->shadows[sub]);
   }
-  WinD3d11MappedSubresource wm{sh.guest_buf, m.RowPitch, m.DepthPitch};
-  std::memcpy(GPtr(out_va), &wm, sizeof(wm));
   return kSOk;
 }
 
 HLE64(kD3d11Dll, __d3d_ctx_unmap, kCdecl) {
+  MapProfileScope prof;
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   gaddr res_guest = Arg(c, 1);
   uint32_t sub = uint32_t(Arg(c, 2));
   if (!ctx || !res_guest) return 0;
-  std::lock_guard<std::recursive_mutex> l(g_mu);
-  auto it = g_by_guest.find(res_guest);
-  if (it == g_by_guest.end()) return 0;
-  auto* res = static_cast<ID3D11Resource*>(it->second.native);
-  auto sit = it->second.shadows.find(sub);
-  if (sit != it->second.shadows.end() && sit->second.active) {
-    MappedShadow& sh = sit->second;
-    if (sh.host_ptr && sh.size && sh.map_type != D3D11_MAP_READ) {
-      std::memcpy(sh.host_ptr, GPtr(sh.guest_buf), sh.size);
+  ComEntry* e = EntryFast(res_guest);
+  if (!e || !e->native) return 0;
+  auto* res = static_cast<ID3D11Resource*>(e->native);
+  auto flush_shadow = [](MappedShadow& sh) {
+    if (sh.active) {
+      if (sh.host_ptr && sh.mapped_bytes && sh.map_type != D3D11_MAP_READ) {
+        std::memcpy(sh.host_ptr, GPtr(sh.guest_buf), sh.mapped_bytes);
+      }
+      sh.active = false;
+      sh.host_ptr = nullptr;
     }
-    sh.active = false;
-    sh.host_ptr = nullptr;
+  };
+  if (sub == 0) {
+    flush_shadow(e->shadow0);
+  } else {
+    std::lock_guard<std::recursive_mutex> l(g_mu);
+    auto sit = e->shadows.find(sub);
+    if (sit != e->shadows.end()) flush_shadow(sit->second);
   }
   ctx->Unmap(res, sub);
   RecordMethod("ID3D11DeviceContext::Unmap");
@@ -1872,6 +2076,7 @@ HLE64(kD3d11Dll, __d3d_ctx_unmap, kCdecl) {
 }
 
 HLE64(kD3d11Dll, __d3d_ctx_ps_set_cb, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::PSSetConstantBuffers");
@@ -1881,13 +2086,12 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_cb, kCdecl) {
        << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), uint32_t(Arg(c, 2))) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11Buffer*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->PSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                            Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11Buffer> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->PSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_il, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::IASetInputLayout");
@@ -1898,6 +2102,7 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_il, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_vb, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   uint32_t num = uint32_t(Arg(c, 2));
@@ -1908,14 +2113,14 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_vb, kCdecl) {
        << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), num) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11Buffer*> arr;
-  UnwrapArray(Arg(c, 3), num, arr);
-  ctx->IASetVertexBuffers(uint32_t(Arg(c, 1)), num, Arg(c, 3) ? arr.data() : nullptr,
+  SmallUnwrap<ID3D11Buffer> arr(Arg(c, 3), num);
+  ctx->IASetVertexBuffers(uint32_t(Arg(c, 1)), num, arr.data,
                           Arg(c, 4) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 4))) : nullptr,
                           Arg(c, 5) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 5))) : nullptr);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_ib, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::IASetIndexBuffer");
@@ -1932,8 +2137,10 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_ib, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_indexed_inst, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexedInstanced");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -1948,8 +2155,10 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed_inst, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_inst, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawInstanced");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -1963,20 +2172,21 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_inst, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_gs_set_cb, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
-  std::vector<ID3D11Buffer*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->GSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                            Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11Buffer> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->GSSetConstantBuffers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_gs_set_shader, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) ctx->GSSetShader(Unwrap<ID3D11GeometryShader>(Arg(c, 1)), nullptr, 0);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_topo, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::IASetPrimitiveTopology");
@@ -1987,21 +2197,19 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_topo, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_srv, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
-  std::vector<ID3D11ShaderResourceView*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->VSSetShaderResources(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                            Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11ShaderResourceView> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->VSSetShaderResources(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_vs_set_samp, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
-  std::vector<ID3D11SamplerState*> arr;
-  UnwrapArray(Arg(c, 3), uint32_t(Arg(c, 2)), arr);
-  ctx->VSSetSamplers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)),
-                     Arg(c, 3) ? arr.data() : nullptr);
+  SmallUnwrap<ID3D11SamplerState> arr(Arg(c, 3), uint32_t(Arg(c, 2)));
+  ctx->VSSetSamplers(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), arr.data);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_begin, kCdecl) {
@@ -2022,6 +2230,7 @@ HLE64(kD3d11Dll, __d3d_ctx_get_data, kCdecl) {
                                uint32_t(Arg(c, 3)), uint32_t(Arg(c, 4))));
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::OMSetRenderTargets");
@@ -2031,13 +2240,13 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
        << ",\"dsv\":" << ObjId(Arg(c, 3)) << "}";
     RecordFrameEvent(os.str());
   }
-  std::vector<ID3D11RenderTargetView*> rtvs;
-  UnwrapArray(Arg(c, 2), uint32_t(Arg(c, 1)), rtvs);
-  ctx->OMSetRenderTargets(uint32_t(Arg(c, 1)), Arg(c, 2) ? rtvs.data() : nullptr,
+  SmallUnwrap<ID3D11RenderTargetView> rtvs(Arg(c, 2), uint32_t(Arg(c, 1)));
+  ctx->OMSetRenderTargets(uint32_t(Arg(c, 1)), rtvs.data,
                           Unwrap<ID3D11DepthStencilView>(Arg(c, 3)));
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   RecordMethod("ID3D11DeviceContext::OMSetBlendState");
@@ -2049,6 +2258,7 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_ds, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::OMSetDepthStencilState");
@@ -2064,14 +2274,17 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_ds, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_draw_auto, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawAuto");
     ctx->DrawAuto();
   }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_state, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::RSSetState");
@@ -2082,6 +2295,7 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_state, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_vp, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::RSSetViewports");
@@ -2099,6 +2313,7 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_vp, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_rs_set_scissor, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::RSSetScissorRects");
@@ -2116,6 +2331,7 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_scissor, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_copy_subres, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::CopySubresourceRegion");
@@ -2134,6 +2350,7 @@ HLE64(kD3d11Dll, __d3d_ctx_copy_subres, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_copy_res, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::CopyResource");
@@ -2149,6 +2366,7 @@ HLE64(kD3d11Dll, __d3d_ctx_copy_res, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_update_subres, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx && Arg(c, 4)) {
     RecordMethod("ID3D11DeviceContext::UpdateSubresource");
@@ -2166,6 +2384,7 @@ HLE64(kD3d11Dll, __d3d_ctx_update_subres, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx && Arg(c, 2)) {
     RecordMethod("ID3D11DeviceContext::ClearRenderTargetView");
@@ -2181,6 +2400,7 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_dsv, kCdecl) {
+  ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     RecordMethod("ID3D11DeviceContext::ClearDepthStencilView");
@@ -2584,14 +2804,16 @@ HLE64(kCompilerDll, D3DCompile, 11) {
     RecordMethod("d3dcompiler_47!D3DCompile");
     std::lock_guard<std::recursive_mutex> l(g_mu);
     auto it = g_by_guest.find(blob);
-    if (it != g_by_guest.end() && it->second.blob_buf) {
-      g_blob_shader_meta[it->second.blob_buf] = {
+    if (it != g_by_guest.end() && it->second->blob_buf) {
+      g_blob_shader_meta[it->second->blob_buf] = {
           entry, target, out_code.size, Fnv1a64(out_code.code, out_code.size)};
     }
   }
   Wr64(pp_code, blob);
-  std::fprintf(stderr, "[d3dcompiler] D3DCompile(%s, %s, %s) -> %zu bytes DXBC\n",
-               src_name.c_str(), entry.c_str(), target.c_str(), out_code.size);
+  if (VerboseShaders()) {
+    std::fprintf(stderr, "[d3dcompiler] D3DCompile(%s, %s, %s) -> %zu bytes DXBC\n",
+                 src_name.c_str(), entry.c_str(), target.c_str(), out_code.size);
+  }
   vkd3d_shader_free_shader_code(&out_code);
   return kSOk;
 }
