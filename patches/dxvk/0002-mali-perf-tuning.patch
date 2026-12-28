@@ -7,8 +7,8 @@ index 0000000..1111111 100644
  #include "d3d11_texture.h"
  
 +#ifdef __ANDROID__
-+constexpr static uint32_t MinFlushIntervalUs = 8000;
-+constexpr static uint32_t IncFlushIntervalUs = 2000;
++constexpr static uint32_t MinFlushIntervalUs = 33000;
++constexpr static uint32_t IncFlushIntervalUs = 8000;
 +#else
  constexpr static uint32_t MinFlushIntervalUs = 750;
  constexpr static uint32_t IncFlushIntervalUs = 250;

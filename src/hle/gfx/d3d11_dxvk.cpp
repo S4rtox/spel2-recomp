@@ -12,6 +12,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcommon.h>
 #include <dxgi.h>
 #include <wsi/native_sdl3.h>
@@ -255,6 +256,17 @@ struct ComEntry {
   // Inline fast slot for subresource 0; map only used for sub != 0.
   MappedShadow shadow0;
   std::unordered_map<uint32_t, MappedShadow> shadows;
+  // Metadata for provably-safe auto DiscardView (LOAD_OP_DONT_CARE).
+  uint32_t rtv_w = 0;
+  uint32_t rtv_h = 0;
+  bool blend_full_overwrite = false;
+  bool ds_disabled = false;
+  bool rs_no_scissor = false;
+  bool vs_ndc_passthrough = false;
+  bool ps_has_discard = false;
+  int32_t il_pos_offset = -1;
+  uint32_t il_pos_slot = 0;
+  std::vector<uint8_t> static_buf_copy;
 };
 
 struct GuestComHeader {
@@ -301,6 +313,18 @@ inline bool VerboseShaders() {
   static const bool enabled = [] {
     const char* e = std::getenv("SPEL2_VERBOSE_SHADERS");
     return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return enabled;
+}
+
+inline bool AutoDiscardEnabled() {
+  static const bool enabled = [] {
+    const char* e = std::getenv("SPEL2_AUTO_DISCARD");
+#ifdef __ANDROID__
+    return !(e && std::strcmp(e, "0") == 0);
+#else
+    return e && *e && std::strcmp(e, "0") != 0;
+#endif
   }();
   return enabled;
 }
@@ -354,6 +378,7 @@ std::atomic<uint64_t> g_prof_map_calls{0};
 std::atomic<uint64_t> g_prof_draw_calls{0};
 std::atomic<uint64_t> g_prof_rt_switches{0};
 std::atomic<uint64_t> g_prof_clears{0};
+std::atomic<uint64_t> g_prof_discards{0};
 std::atomic<uint64_t> g_prof_flushes{0};
 std::atomic<uint64_t> g_prof_queries{0};
 std::atomic<uint32_t> g_rt_created_count{0};
@@ -814,6 +839,383 @@ inline void ClearGuestComHeader(gaddr self) {
   std::memcpy(GPtr(self), &zero, sizeof(zero));
 }
 
+// ---- Auto DiscardView (LOAD_OP_DONT_CARE) state & verification --------------
+
+struct DrawState {
+  uint32_t cur_num_rtvs = 0;
+  ID3D11RenderTargetView* cur_rtv0 = nullptr;
+  uint32_t cur_rtv0_w = 0;
+  uint32_t cur_rtv0_h = 0;
+  ID3D11DepthStencilView* cur_dsv = nullptr;
+  bool rtv0_untouched = false;
+  bool blend_full_overwrite = true;   // D3D11 default blend: disabled, RGBA write
+  bool ds_disabled = false;           // D3D11 default DS: depth enabled
+  bool rs_no_scissor = true;          // D3D11 default RS: scissor disabled
+  uint32_t num_vps = 0;
+  D3D11_VIEWPORT vp0{};
+  bool vs_ndc_passthrough = false;
+  bool ps_no_discard = false;
+  int32_t il_pos_offset = -1;
+  uint32_t il_pos_slot = 0;
+  D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  ComEntry* vb_entry[4] = {};
+  uint32_t vb_stride[4] = {};
+  uint32_t vb_offset[4] = {};
+  ComEntry* ib_entry = nullptr;
+  DXGI_FORMAT ib_fmt = DXGI_FORMAT_UNKNOWN;
+  uint32_t ib_offset = 0;
+};
+
+DrawState g_draw_state;
+
+uint32_t FormatByteSize(DXGI_FORMAT fmt) {
+  switch (fmt) {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+      return 16;
+    case DXGI_FORMAT_R32G32B32_FLOAT:
+    case DXGI_FORMAT_R32G32B32_UINT:
+    case DXGI_FORMAT_R32G32B32_SINT:
+      return 12;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_UINT:
+    case DXGI_FORMAT_R32G32_SINT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT:
+    case DXGI_FORMAT_R16G16B16A16_SINT:
+      return 8;
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM:
+    case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_UINT:
+    case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+      return 4;
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R8G8_UNORM:
+      return 2;
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_UINT:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+bool AsciiEqNoCase(const char* a, const char* b) {
+  if (!a || !b) return false;
+  while (*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? char(*a + 32) : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? char(*b + 32) : *b;
+    if (ca != cb) return false;
+    ++a;
+    ++b;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+bool FindDxbcShex(const void* data, size_t size, const uint32_t*& out_words, uint32_t& out_len) {
+  if (!data || size < 32) return false;
+  const auto* b = static_cast<const uint8_t*>(data);
+  if (std::memcmp(b, "DXBC", 4) != 0) return false;
+  uint32_t chunk_count = 0;
+  std::memcpy(&chunk_count, b + 28, 4);
+  if (chunk_count == 0 || 32ull + size_t(chunk_count) * 4ull > size) return false;
+  for (uint32_t c = 0; c < chunk_count; ++c) {
+    uint32_t off = 0;
+    std::memcpy(&off, b + 32 + size_t(c) * 4, 4);
+    if (size_t(off) + 8 > size) return false;
+    uint32_t len = 0;
+    std::memcpy(&len, b + off + 4, 4);
+    if (size_t(off) + 8 + size_t(len) > size) return false;
+    if (std::memcmp(b + off, "SHDR", 4) == 0 || std::memcmp(b + off, "SHEX", 4) == 0) {
+      if (len < 8 || (uintptr_t(b + off + 8) & 3u) != 0) return false;
+      const auto* w = reinterpret_cast<const uint32_t*>(b + off + 8);
+      if (w[1] < 2 || size_t(w[1]) * 4 > len) return false;
+      out_words = w;
+      out_len = w[1];
+      return true;
+    }
+  }
+  return false;
+}
+
+bool DxbcPsHasDiscard(const void* data, size_t size) {
+  const uint32_t* w = nullptr;
+  uint32_t tok_len = 0;
+  if (!FindDxbcShex(data, size, w, tok_len)) return true;  // fail-safe
+  for (uint32_t pos = 2; pos < tok_len;) {
+    const uint32_t tok = w[pos];
+    const uint32_t op = tok & 0x7FFu;
+    uint32_t oplen = 0;
+    if (op == 53u) {
+      if (pos + 1 >= tok_len) return true;
+      oplen = w[pos + 1];
+      if (oplen < 2 || pos + oplen > tok_len) return true;
+    } else {
+      oplen = (tok >> 24) & 0x7Fu;
+      if (oplen == 0 || pos + oplen > tok_len) return true;
+      if (op == 13u) return true;  // D3D10_SB_OPCODE_DISCARD
+    }
+    pos += oplen;
+  }
+  return false;
+}
+
+bool DxbcVsIsNdcPassthrough(const void* data, size_t size) {
+  const uint32_t* w = nullptr;
+  uint32_t tok_len = 0;
+  if (!FindDxbcShex(data, size, w, tok_len)) return false;
+  uint32_t o0_writes = 0;
+  bool o0_is_mov_v0 = false;
+  for (uint32_t pos = 2; pos < tok_len;) {
+    const uint32_t tok = w[pos];
+    const uint32_t op = tok & 0x7FFu;
+    uint32_t oplen = 0;
+    if (op == 53u) {
+      if (pos + 1 >= tok_len) return false;
+      oplen = w[pos + 1];
+      if (oplen < 2 || pos + oplen > tok_len) return false;
+      pos += oplen;
+      continue;
+    }
+    oplen = (tok >> 24) & 0x7Fu;
+    if (oplen == 0 || pos + oplen > tok_len) return false;
+
+    if (op == 89u || op == 31u || op == 48u || op == 76u) {
+      // CB, IF, LOOP, or SWITCH present -> not a pure passthrough VS.
+      return false;
+    }
+    if (op >= 88u && op <= 107u) {
+      pos += oplen;
+      continue;
+    }
+    // Check if dst writes to Output register o0.
+    uint32_t k = pos + 1;
+    uint32_t et = tok;
+    while (et & 0x80000000u) {
+      if (k >= pos + oplen) return false;
+      et = w[k++];
+    }
+    if (k < pos + oplen) {
+      const uint32_t ot = w[k++];
+      uint32_t et2 = ot;
+      while (et2 & 0x80000000u) {
+        if (k >= pos + oplen) return false;
+        et2 = w[k++];
+      }
+      const uint32_t otype = (ot >> 12) & 0xFFu;
+      if (otype == 2u) {  // Output
+        const uint32_t dim = (ot >> 20) & 0x3u;
+        const uint32_t rep0 = (ot >> 22) & 0x7u;
+        if (dim != 1u || rep0 != 0u || k >= pos + oplen) return false;
+        if (w[k] == 0u) {
+          ++o0_writes;
+          // Literally: mov o0.xyzw, v0.xyzw (no modifiers, no ext tokens).
+          constexpr uint32_t kDstO0Xyzw = (2u << 12) | 2u | (0xFu << 4) | (1u << 20);
+          constexpr uint32_t kSrcV0Xyzw = (1u << 12) | 2u | (1u << 2) | (0xE4u << 4) | (1u << 20);
+          if (op == 54u && oplen == 5u && (tok & 0x807FE000u) == 0u &&
+              w[pos + 1] == kDstO0Xyzw && w[pos + 2] == 0u &&
+              w[pos + 3] == kSrcV0Xyzw && w[pos + 4] == 0u) {
+            o0_is_mov_v0 = true;
+          } else {
+            return false;
+          }
+        }
+      }
+    }
+    pos += oplen;
+  }
+  return o0_writes == 1u && o0_is_mov_v0;
+}
+
+bool PointInTriNdc(float px, float py, const float* x, const float* y) {
+  auto edge = [](float ax, float ay, float bx, float by, float cx, float cy) {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  };
+  const float e0 = edge(x[0], y[0], x[1], y[1], px, py);
+  const float e1 = edge(x[1], y[1], x[2], y[2], px, py);
+  const float e2 = edge(x[2], y[2], x[0], y[0], px, py);
+  const bool all_pos = (e0 >= -1e-3f && e1 >= -1e-3f && e2 >= -1e-3f);
+  const bool all_neg = (e0 <= 1e-3f && e1 <= 1e-3f && e2 <= 1e-3f);
+  return all_pos || all_neg;
+}
+
+bool CoversFullNdc(D3D11_PRIMITIVE_TOPOLOGY topo, uint32_t count,
+                   const float* vx, const float* vy) {
+  constexpr float kEps = 1e-3f;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!std::isfinite(vx[i]) || !std::isfinite(vy[i])) return false;
+  }
+  auto corner_idx = [&](float x, float y) -> int {
+    if (std::fabs(x + 1.0f) <= kEps && std::fabs(y + 1.0f) <= kEps) return 0;
+    if (std::fabs(x - 1.0f) <= kEps && std::fabs(y + 1.0f) <= kEps) return 1;
+    if (std::fabs(x + 1.0f) <= kEps && std::fabs(y - 1.0f) <= kEps) return 2;
+    if (std::fabs(x - 1.0f) <= kEps && std::fabs(y - 1.0f) <= kEps) return 3;
+    return -1;
+  };
+  if (count == 3 &&
+      (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+       topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP)) {
+    return PointInTriNdc(-1.0f, -1.0f, vx, vy) &&
+           PointInTriNdc(1.0f, -1.0f, vx, vy) &&
+           PointInTriNdc(-1.0f, 1.0f, vx, vy) &&
+           PointInTriNdc(1.0f, 1.0f, vx, vy);
+  }
+  if (count == 4 && topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP) {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < 4; ++i) {
+      int ci = corner_idx(vx[i], vy[i]);
+      if (ci < 0) return false;
+      mask |= (1u << ci);
+    }
+    // Opposite corners in a quad strip must be diagonally opposite.
+    return mask == 0xFu && std::fabs(vx[0] - vx[3]) > 1.9f && std::fabs(vy[0] - vy[3]) > 1.9f;
+  }
+  if (count == 6 && topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
+    uint32_t m0 = 0, m1 = 0;
+    for (uint32_t i = 0; i < 3; ++i) {
+      int ci = corner_idx(vx[i], vy[i]);
+      if (ci < 0) return false;
+      m0 |= (1u << ci);
+    }
+    for (uint32_t i = 3; i < 6; ++i) {
+      int ci = corner_idx(vx[i], vy[i]);
+      if (ci < 0) return false;
+      m1 |= (1u << ci);
+    }
+    return (m0 | m1) == 0xFu && m0 != m1;
+  }
+  return false;
+}
+
+void MaybeDiscardRtvBeforeDraw(ID3D11DeviceContext* ctx, bool indexed,
+                               uint32_t count, uint32_t start, int32_t base_vtx) {
+  if (!g_draw_state.rtv0_untouched) return;
+  g_draw_state.rtv0_untouched = false;
+  if (!AutoDiscardEnabled()) return;
+
+  const DrawState& ds = g_draw_state;
+  if (ds.cur_num_rtvs != 1 || !ds.cur_rtv0 || ds.cur_rtv0_w == 0 || ds.cur_rtv0_h == 0) return;
+  if (!ds.blend_full_overwrite) return;
+  if (ds.cur_dsv != nullptr && !ds.ds_disabled) return;
+  if (!ds.rs_no_scissor) return;
+  if (ds.num_vps < 1 ||
+      ds.vp0.TopLeftX > 0.0f || ds.vp0.TopLeftY > 0.0f ||
+      ds.vp0.TopLeftX + ds.vp0.Width < float(ds.cur_rtv0_w) ||
+      ds.vp0.TopLeftY + ds.vp0.Height < float(ds.cur_rtv0_h)) {
+    return;
+  }
+  if (!ds.vs_ndc_passthrough || !ds.ps_no_discard) return;
+  if (ds.il_pos_offset < 0 || ds.il_pos_slot >= 4) return;
+  if (!((ds.topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && (count == 3 || count == 6)) ||
+        (ds.topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && (count == 3 || count == 4)))) {
+    return;
+  }
+
+  ComEntry* vb = ds.vb_entry[ds.il_pos_slot];
+  if (!vb) return;
+  const uint8_t* vb_ptr = nullptr;
+  size_t vb_size = 0;
+  if (vb->shadow0.guest_buf && vb->shadow0.mapped_bytes > 0) {
+    vb_ptr = static_cast<const uint8_t*>(GPtr(vb->shadow0.guest_buf));
+    vb_size = vb->shadow0.mapped_bytes;
+  } else if (!vb->static_buf_copy.empty()) {
+    vb_ptr = vb->static_buf_copy.data();
+    vb_size = vb->static_buf_copy.size();
+  } else {
+    return;
+  }
+  const uint32_t vb_stride = ds.vb_stride[ds.il_pos_slot];
+  const uint32_t vb_off = ds.vb_offset[ds.il_pos_slot];
+  if (vb_stride < 8) return;
+
+  const uint8_t* ib_ptr = nullptr;
+  size_t ib_size = 0;
+  uint32_t idx_stride = 0;
+  if (indexed) {
+    if (!ds.ib_entry) return;
+    if (ds.ib_entry->shadow0.guest_buf && ds.ib_entry->shadow0.mapped_bytes > 0) {
+      ib_ptr = static_cast<const uint8_t*>(GPtr(ds.ib_entry->shadow0.guest_buf));
+      ib_size = ds.ib_entry->shadow0.mapped_bytes;
+    } else if (!ds.ib_entry->static_buf_copy.empty()) {
+      ib_ptr = ds.ib_entry->static_buf_copy.data();
+      ib_size = ds.ib_entry->static_buf_copy.size();
+    } else {
+      return;
+    }
+    if (ds.ib_fmt == DXGI_FORMAT_R16_UINT) idx_stride = 2;
+    else if (ds.ib_fmt == DXGI_FORMAT_R32_UINT) idx_stride = 4;
+    else return;
+  }
+
+  float vx[6] = {};
+  float vy[6] = {};
+  for (uint32_t i = 0; i < count; ++i) {
+    int64_t vidx = 0;
+    if (indexed) {
+      const size_t ioff = size_t(ds.ib_offset) + size_t(start + i) * idx_stride;
+      if (ioff + idx_stride > ib_size) return;
+      uint32_t raw_idx = 0;
+      if (idx_stride == 2) {
+        uint16_t idx16 = 0;
+        std::memcpy(&idx16, ib_ptr + ioff, 2);
+        raw_idx = idx16;
+      } else {
+        std::memcpy(&raw_idx, ib_ptr + ioff, 4);
+      }
+      vidx = int64_t(raw_idx) + int64_t(base_vtx);
+    } else {
+      vidx = int64_t(start) + int64_t(i);
+    }
+    if (vidx < 0) return;
+    const size_t voff = size_t(vb_off) + size_t(vidx) * size_t(vb_stride) + size_t(ds.il_pos_offset);
+    if (voff + 8 > vb_size) return;
+    std::memcpy(&vx[i], vb_ptr + voff, 4);
+    std::memcpy(&vy[i], vb_ptr + voff + 4, 4);
+  }
+
+  if (!CoversFullNdc(ds.topo, count, vx, vy)) return;
+
+  ID3D11DeviceContext1* ctx1 = nullptr;
+  if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                    reinterpret_cast<void**>(&ctx1))) && ctx1) {
+    ctx1->DiscardView(ds.cur_rtv0);
+    ctx1->Release();
+    if (ProfileEnabled()) g_prof_discards.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void ClearDrawStateEntry(ComEntry* e) {
+  if (!e) return;
+  if (e->native == g_draw_state.cur_rtv0) {
+    g_draw_state.cur_rtv0 = nullptr;
+    g_draw_state.cur_rtv0_w = 0;
+    g_draw_state.cur_rtv0_h = 0;
+    g_draw_state.rtv0_untouched = false;
+  }
+  if (e->native == g_draw_state.cur_dsv) {
+    g_draw_state.cur_dsv = nullptr;
+  }
+  for (uint32_t i = 0; i < 4; ++i) {
+    if (g_draw_state.vb_entry[i] == e) g_draw_state.vb_entry[i] = nullptr;
+  }
+  if (g_draw_state.ib_entry == e) g_draw_state.ib_entry = nullptr;
+}
+
 // ---- Common IUnknown --------------------------------------------------------
 
 HLE64(kD3d11Dll, __com_qi, kCdecl) {
@@ -912,6 +1314,7 @@ HLE64(kD3d11Dll, __com_release, kCdecl) {
   ComKind kind = e.kind;
   ULONG left = native->Release();
   if (left == 0) {
+    ClearDrawStateEntry(&e);
     FreeEntryShadows(e);
     g_by_native.erase(NativeKey(native, kind));
     g_by_guest.erase(it);
@@ -1326,6 +1729,7 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
       double draw_calls = double(g_prof_draw_calls.exchange(0, std::memory_order_relaxed)) * inv;
       double rt_switches = double(g_prof_rt_switches.exchange(0, std::memory_order_relaxed)) * inv;
       double clears = double(g_prof_clears.exchange(0, std::memory_order_relaxed)) * inv;
+      double discards = double(g_prof_discards.exchange(0, std::memory_order_relaxed)) * inv;
       double flushes = double(g_prof_flushes.exchange(0, std::memory_order_relaxed)) * inv;
       double queries = double(g_prof_queries.exchange(0, std::memory_order_relaxed)) * inv;
 #ifdef __ANDROID__
@@ -1334,26 +1738,26 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
       g_prof_prev_submits = cur_submits;
       if (flushes > 0.0 || queries > 0.0) {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f submits=%.1f flush=%.1f q=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f flush=%.1f q=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, submits, flushes, queries);
+                     present_ms, draw_calls, rt_switches, clears, discards, submits, flushes, queries);
       } else {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f submits=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, submits);
+                     present_ms, draw_calls, rt_switches, clears, discards, submits);
       }
 #else
       if (flushes > 0.0 || queries > 0.0) {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f flush=%.1f q=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f flush=%.1f q=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, flushes, queries);
+                     present_ms, draw_calls, rt_switches, clears, discards, flushes, queries);
       } else {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears);
+                     present_ms, draw_calls, rt_switches, clears, discards);
       }
 #endif
       g_prof_win_start_ns = present_t1;
@@ -1650,7 +2054,14 @@ HLE64(kD3d11Dll, __d3d_dev_create_buffer, kCdecl) {
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && buf) ? WrapCom(buf, ComKind::D3dBuffer) : 0;
     if (w) {
-      if (ComEntry* e = EntryFast(w)) e->cached_byte_width = desc->ByteWidth;
+      if (ComEntry* e = EntryFast(w)) {
+        e->cached_byte_width = desc->ByteWidth;
+        if ((desc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) &&
+            pinit && pinit->pSysMem && desc->ByteWidth <= 65536u) {
+          e->static_buf_copy.resize(desc->ByteWidth);
+          std::memcpy(e->static_buf_copy.data(), pinit->pSysMem, desc->ByteWidth);
+        }
+      }
     }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
@@ -1807,6 +2218,22 @@ HLE64(kD3d11Dll, __d3d_dev_create_rtv, kCdecl) {
   HRESULT hr = dev->CreateRenderTargetView(res, desc, ppv ? &v : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && v) ? WrapCom(v, ComKind::D3dRtv) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D),
+                                          reinterpret_cast<void**>(&tex))) && tex) {
+          D3D11_TEXTURE2D_DESC td{};
+          tex->GetDesc(&td);
+          tex->Release();
+          uint32_t mip = (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D)
+                             ? desc->Texture2D.MipSlice
+                             : 0u;
+          e->rtv_w = std::max(1u, td.Width >> mip);
+          e->rtv_h = std::max(1u, td.Height >> mip);
+        }
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateRenderTargetView");
@@ -1868,6 +2295,34 @@ HLE64(kD3d11Dll, __d3d_dev_create_input_layout, kCdecl) {
   HRESULT hr = dev->CreateInputLayout(elems.data(), num, GPtr(bc_va), bc_len, ppv ? &il : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && il) ? WrapCom(il, ComKind::D3dInputLayout) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        uint32_t slot_off[16] = {};
+        for (uint32_t i = 0; i < num; ++i) {
+          const auto& el = elems[i];
+          const uint32_t slot = el.InputSlot;
+          uint32_t off = el.AlignedByteOffset;
+          if (off == D3D11_APPEND_ALIGNED_ELEMENT) {
+            off = (slot < 16) ? slot_off[slot] : 0u;
+          }
+          const uint32_t sz = FormatByteSize(el.Format);
+          if (slot < 16 && sz > 0) {
+            slot_off[slot] = off + sz;
+          }
+          if (e->il_pos_offset < 0 &&
+              el.SemanticIndex == 0 &&
+              el.InputSlotClass == D3D11_INPUT_PER_VERTEX_DATA &&
+              (AsciiEqNoCase(el.SemanticName, "POSITION") ||
+               AsciiEqNoCase(el.SemanticName, "SV_POSITION")) &&
+              (el.Format == DXGI_FORMAT_R32G32_FLOAT ||
+               el.Format == DXGI_FORMAT_R32G32B32_FLOAT ||
+               el.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)) {
+            e->il_pos_offset = int32_t(off);
+            e->il_pos_slot = slot;
+          }
+        }
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateInputLayout");
@@ -1901,6 +2356,11 @@ HLE64(kD3d11Dll, __d3d_dev_create_vs, kCdecl) {
   HRESULT hr = dev->CreateVertexShader(GPtr(bc_va), bc_len, nullptr, ppv ? &s : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dVertexShader) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->vs_ndc_passthrough = DxbcVsIsNdcPassthrough(GPtr(bc_va), bc_len);
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateVertexShader");
@@ -1941,6 +2401,11 @@ HLE64(kD3d11Dll, __d3d_dev_create_ps, kCdecl) {
   HRESULT hr = dev->CreatePixelShader(GPtr(bc_va), bc_len, nullptr, ppv ? &s : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dPixelShader) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->ps_has_discard = DxbcPsHasDiscard(GPtr(bc_va), bc_len);
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreatePixelShader");
@@ -1969,6 +2434,14 @@ HLE64(kD3d11Dll, __d3d_dev_create_blend, kCdecl) {
   HRESULT hr = dev->CreateBlendState(desc, ppv ? &s : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dBlendState) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->blend_full_overwrite =
+            !desc->AlphaToCoverageEnable &&
+            !desc->RenderTarget[0].BlendEnable &&
+            (desc->RenderTarget[0].RenderTargetWriteMask & 0xFu) == 0xFu;
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateBlendState");
@@ -2000,6 +2473,11 @@ HLE64(kD3d11Dll, __d3d_dev_create_ds, kCdecl) {
   HRESULT hr = dev->CreateDepthStencilState(desc, ppv ? &s : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dDepthStencilState) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->ds_disabled = !desc->DepthEnable && !desc->StencilEnable;
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateDepthStencilState");
@@ -2026,6 +2504,11 @@ HLE64(kD3d11Dll, __d3d_dev_create_rast, kCdecl) {
   HRESULT hr = dev->CreateRasterizerState(desc, ppv ? &s : nullptr);
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dRasterizerState) : 0;
+    if (w) {
+      if (ComEntry* e = EntryFast(w)) {
+        e->rs_no_scissor = !desc->ScissorEnable;
+      }
+    }
     Wr64(ppv, w);
     if (w && ManifestActive()) {
       RecordMethod("ID3D11Device::CreateRasterizerState");
@@ -2235,7 +2718,9 @@ HLE64(kD3d11Dll, __d3d_ctx_ps_set_shader, kCdecl) {
     RecordMethod("ID3D11DeviceContext::PSSetShader");
     if (RecordingFrame())
       RecordFrameEvent("{\"op\":\"PSSetShader\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
-    ctx->PSSetShader(Unwrap<ID3D11PixelShader>(Arg(c, 1)), nullptr, 0);
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.ps_no_discard = (e && !e->ps_has_discard);
+    ctx->PSSetShader(e ? static_cast<ID3D11PixelShader*>(e->native) : nullptr, nullptr, 0);
   }
   return 0;
 }
@@ -2261,7 +2746,9 @@ HLE64(kD3d11Dll, __d3d_ctx_vs_set_shader, kCdecl) {
     RecordMethod("ID3D11DeviceContext::VSSetShader");
     if (RecordingFrame())
       RecordFrameEvent("{\"op\":\"VSSetShader\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
-    ctx->VSSetShader(Unwrap<ID3D11VertexShader>(Arg(c, 1)), nullptr, 0);
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.vs_ndc_passthrough = (e && e->vs_ndc_passthrough);
+    ctx->VSSetShader(e ? static_cast<ID3D11VertexShader*>(e->native) : nullptr, nullptr, 0);
   }
   return 0;
 }
@@ -2269,16 +2756,20 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    const uint32_t count = uint32_t(Arg(c, 1));
+    const uint32_t start = uint32_t(Arg(c, 2));
+    const int32_t base = int32_t(Arg(c, 3));
     if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexed");
     if (RecordingFrame()) {
       std::ostringstream os;
-      os << "{\"op\":\"DrawIndexed\",\"count\":" << uint32_t(Arg(c, 1))
-         << ",\"start\":" << uint32_t(Arg(c, 2))
-         << ",\"base\":" << int32_t(Arg(c, 3)) << "}";
+      os << "{\"op\":\"DrawIndexed\",\"count\":" << count
+         << ",\"start\":" << start
+         << ",\"base\":" << base << "}";
       RecordFrameEvent(os.str());
     }
-    ctx->DrawIndexed(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)), int32_t(Arg(c, 3)));
+    MaybeDiscardRtvBeforeDraw(ctx, true, count, start, base);
+    ctx->DrawIndexed(count, start, base);
   }
   return 0;
 }
@@ -2286,15 +2777,18 @@ HLE64(kD3d11Dll, __d3d_ctx_draw, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    const uint32_t count = uint32_t(Arg(c, 1));
+    const uint32_t start = uint32_t(Arg(c, 2));
     if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::Draw");
     if (RecordingFrame()) {
       std::ostringstream os;
-      os << "{\"op\":\"Draw\",\"count\":" << uint32_t(Arg(c, 1))
-         << ",\"start\":" << uint32_t(Arg(c, 2)) << "}";
+      os << "{\"op\":\"Draw\",\"count\":" << count
+         << ",\"start\":" << start << "}";
       RecordFrameEvent(os.str());
     }
-    ctx->Draw(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+    MaybeDiscardRtvBeforeDraw(ctx, false, count, start, 0);
+    ctx->Draw(count, start);
   }
   return 0;
 }
@@ -2408,7 +2902,10 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_il, kCdecl) {
     RecordMethod("ID3D11DeviceContext::IASetInputLayout");
     if (RecordingFrame())
       RecordFrameEvent("{\"op\":\"IASetInputLayout\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
-    ctx->IASetInputLayout(Unwrap<ID3D11InputLayout>(Arg(c, 1)));
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.il_pos_offset = e ? e->il_pos_offset : -1;
+    g_draw_state.il_pos_slot = e ? e->il_pos_slot : 0u;
+    ctx->IASetInputLayout(e ? static_cast<ID3D11InputLayout*>(e->native) : nullptr);
   }
   return 0;
 }
@@ -2416,18 +2913,28 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_vb, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  uint32_t start_slot = uint32_t(Arg(c, 1));
   uint32_t num = uint32_t(Arg(c, 2));
+  gaddr bufs_va = Arg(c, 3);
+  const auto* strides = Arg(c, 4) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 4))) : nullptr;
+  const auto* offsets = Arg(c, 5) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 5))) : nullptr;
   RecordMethod("ID3D11DeviceContext::IASetVertexBuffers");
   if (RecordingFrame()) {
     std::ostringstream os;
-    os << "{\"op\":\"IASetVertexBuffers\",\"slot\":" << uint32_t(Arg(c, 1))
-       << ",\"bufs\":" << ObjIdArrayJson(Arg(c, 3), num) << "}";
+    os << "{\"op\":\"IASetVertexBuffers\",\"slot\":" << start_slot
+       << ",\"bufs\":" << ObjIdArrayJson(bufs_va, num) << "}";
     RecordFrameEvent(os.str());
   }
-  SmallUnwrap<ID3D11Buffer> arr(Arg(c, 3), num);
-  ctx->IASetVertexBuffers(uint32_t(Arg(c, 1)), num, arr.data,
-                          Arg(c, 4) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 4))) : nullptr,
-                          Arg(c, 5) ? reinterpret_cast<const UINT*>(GPtr(Arg(c, 5))) : nullptr);
+  for (uint32_t i = 0; i < num; ++i) {
+    uint32_t slot = start_slot + i;
+    if (slot < 4) {
+      g_draw_state.vb_entry[slot] = bufs_va ? EntryFast(Rd64(bufs_va + uint64_t(i) * 8)) : nullptr;
+      g_draw_state.vb_stride[slot] = strides ? strides[i] : 0u;
+      g_draw_state.vb_offset[slot] = offsets ? offsets[i] : 0u;
+    }
+  }
+  SmallUnwrap<ID3D11Buffer> arr(bufs_va, num);
+  ctx->IASetVertexBuffers(start_slot, num, arr.data, strides, offsets);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_ia_set_ib, kCdecl) {
@@ -2442,8 +2949,12 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_ib, kCdecl) {
          << ",\"offset\":" << uint32_t(Arg(c, 3)) << "}";
       RecordFrameEvent(os.str());
     }
-    ctx->IASetIndexBuffer(Unwrap<ID3D11Buffer>(Arg(c, 1)),
-                          DXGI_FORMAT(uint32_t(Arg(c, 2))), uint32_t(Arg(c, 3)));
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.ib_entry = e;
+    g_draw_state.ib_fmt = DXGI_FORMAT(uint32_t(Arg(c, 2)));
+    g_draw_state.ib_offset = uint32_t(Arg(c, 3));
+    ctx->IASetIndexBuffer(e ? static_cast<ID3D11Buffer*>(e->native) : nullptr,
+                          g_draw_state.ib_fmt, g_draw_state.ib_offset);
   }
   return 0;
 }
@@ -2451,6 +2962,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed_inst, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    g_draw_state.rtv0_untouched = false;
     if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexedInstanced");
     if (RecordingFrame()) {
@@ -2469,6 +2981,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_inst, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    g_draw_state.rtv0_untouched = false;
     if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawInstanced");
     if (RecordingFrame()) {
@@ -2503,7 +3016,8 @@ HLE64(kD3d11Dll, __d3d_ctx_ia_set_topo, kCdecl) {
     RecordMethod("ID3D11DeviceContext::IASetPrimitiveTopology");
     if (RecordingFrame())
       RecordFrameEvent("{\"op\":\"IASetPrimitiveTopology\",\"topo\":" + std::to_string(uint32_t(Arg(c, 1))) + "}");
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY(uint32_t(Arg(c, 1))));
+    g_draw_state.topo = D3D11_PRIMITIVE_TOPOLOGY(uint32_t(Arg(c, 1)));
+    ctx->IASetPrimitiveTopology(g_draw_state.topo);
   }
   return 0;
 }
@@ -2546,16 +3060,32 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
   if (ProfileEnabled()) g_prof_rt_switches.fetch_add(1, std::memory_order_relaxed);
+  uint32_t num = uint32_t(Arg(c, 1));
+  gaddr rtvs_va = Arg(c, 2);
   RecordMethod("ID3D11DeviceContext::OMSetRenderTargets");
   if (RecordingFrame()) {
     std::ostringstream os;
-    os << "{\"op\":\"OMSetRenderTargets\",\"rtvs\":" << ObjIdArrayJson(Arg(c, 2), uint32_t(Arg(c, 1)))
+    os << "{\"op\":\"OMSetRenderTargets\",\"rtvs\":" << ObjIdArrayJson(rtvs_va, num)
        << ",\"dsv\":" << ObjId(Arg(c, 3)) << "}";
     RecordFrameEvent(os.str());
   }
-  SmallUnwrap<ID3D11RenderTargetView> rtvs(Arg(c, 2), uint32_t(Arg(c, 1)));
-  ctx->OMSetRenderTargets(uint32_t(Arg(c, 1)), rtvs.data,
-                          Unwrap<ID3D11DepthStencilView>(Arg(c, 3)));
+  SmallUnwrap<ID3D11RenderTargetView> rtvs(rtvs_va, num);
+  auto* dsv = Unwrap<ID3D11DepthStencilView>(Arg(c, 3));
+  g_draw_state.cur_num_rtvs = num;
+  g_draw_state.cur_dsv = dsv;
+  if (num == 1 && rtvs_va && rtvs.data[0]) {
+    ComEntry* r0 = EntryFast(Rd64(rtvs_va));
+    g_draw_state.cur_rtv0 = rtvs.data[0];
+    g_draw_state.cur_rtv0_w = r0 ? r0->rtv_w : 0u;
+    g_draw_state.cur_rtv0_h = r0 ? r0->rtv_h : 0u;
+    g_draw_state.rtv0_untouched = (r0 != nullptr && r0->rtv_w > 0 && r0->rtv_h > 0);
+  } else {
+    g_draw_state.cur_rtv0 = nullptr;
+    g_draw_state.cur_rtv0_w = 0;
+    g_draw_state.cur_rtv0_h = 0;
+    g_draw_state.rtv0_untouched = false;
+  }
+  ctx->OMSetRenderTargets(num, rtvs.data, dsv);
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
@@ -2565,9 +3095,18 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_blend, kCdecl) {
   RecordMethod("ID3D11DeviceContext::OMSetBlendState");
   if (RecordingFrame())
     RecordFrameEvent("{\"op\":\"OMSetBlendState\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
-  ctx->OMSetBlendState(Unwrap<ID3D11BlendState>(Arg(c, 1)),
-                       Arg(c, 2) ? reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2))) : nullptr,
-                       uint32_t(Arg(c, 3)));
+  if (Arg(c, 1) == 0) {
+    g_draw_state.blend_full_overwrite = true;
+    ctx->OMSetBlendState(nullptr,
+                         Arg(c, 2) ? reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2))) : nullptr,
+                         uint32_t(Arg(c, 3)));
+  } else {
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.blend_full_overwrite = e ? e->blend_full_overwrite : false;
+    ctx->OMSetBlendState(e ? static_cast<ID3D11BlendState*>(e->native) : nullptr,
+                         Arg(c, 2) ? reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2))) : nullptr,
+                         uint32_t(Arg(c, 3)));
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_om_set_ds, kCdecl) {
@@ -2581,7 +3120,9 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_ds, kCdecl) {
          << ",\"stencil_ref\":" << uint32_t(Arg(c, 2)) << "}";
       RecordFrameEvent(os.str());
     }
-    ctx->OMSetDepthStencilState(Unwrap<ID3D11DepthStencilState>(Arg(c, 1)),
+    ComEntry* e = EntryFast(Arg(c, 1));
+    g_draw_state.ds_disabled = (e && e->ds_disabled);
+    ctx->OMSetDepthStencilState(e ? static_cast<ID3D11DepthStencilState*>(e->native) : nullptr,
                                 uint32_t(Arg(c, 2)));
   }
   return 0;
@@ -2590,6 +3131,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_auto, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
+    g_draw_state.rtv0_untouched = false;
     if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawAuto");
     ctx->DrawAuto();
@@ -2603,7 +3145,14 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_state, kCdecl) {
     RecordMethod("ID3D11DeviceContext::RSSetState");
     if (RecordingFrame())
       RecordFrameEvent("{\"op\":\"RSSetState\",\"id\":" + std::to_string(ObjId(Arg(c, 1))) + "}");
-    ctx->RSSetState(Unwrap<ID3D11RasterizerState>(Arg(c, 1)));
+    if (Arg(c, 1) == 0) {
+      g_draw_state.rs_no_scissor = true;
+      ctx->RSSetState(nullptr);
+    } else {
+      ComEntry* e = EntryFast(Arg(c, 1));
+      g_draw_state.rs_no_scissor = e ? e->rs_no_scissor : false;
+      ctx->RSSetState(e ? static_cast<ID3D11RasterizerState*>(e->native) : nullptr);
+    }
   }
   return 0;
 }
@@ -2614,6 +3163,8 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_vp, kCdecl) {
     RecordMethod("ID3D11DeviceContext::RSSetViewports");
     uint32_t count = uint32_t(Arg(c, 1));
     auto* vps = Arg(c, 2) ? reinterpret_cast<const D3D11_VIEWPORT*>(GPtr(Arg(c, 2))) : nullptr;
+    g_draw_state.num_vps = (vps ? count : 0u);
+    if (count > 0 && vps) g_draw_state.vp0 = vps[0];
     if (RecordingFrame() && count && vps) {
       std::ostringstream os;
       os << "{\"op\":\"RSSetViewports\",\"x\":" << vps[0].TopLeftX
@@ -2689,10 +3240,19 @@ HLE64(kD3d11Dll, __d3d_ctx_update_subres, kCdecl) {
          << ",\"sub\":" << uint32_t(Arg(c, 2)) << "}";
       RecordFrameEvent(os.str());
     }
+    auto* box = Arg(c, 3) ? reinterpret_cast<const D3D11_BOX*>(GPtr(Arg(c, 3))) : nullptr;
+    ComEntry* dst_e = EntryFast(Arg(c, 1));
+    if (dst_e && dst_e->kind == ComKind::D3dBuffer) {
+      if (!box && dst_e->cached_byte_width > 0 && dst_e->cached_byte_width <= 65536u && Arg(c, 4)) {
+        dst_e->static_buf_copy.resize(size_t(dst_e->cached_byte_width));
+        std::memcpy(dst_e->static_buf_copy.data(), GPtr(Arg(c, 4)), size_t(dst_e->cached_byte_width));
+      } else {
+        dst_e->static_buf_copy.clear();
+      }
+    }
     ctx->UpdateSubresource(
-        Unwrap<ID3D11Resource>(Arg(c, 1)), uint32_t(Arg(c, 2)),
-        Arg(c, 3) ? reinterpret_cast<const D3D11_BOX*>(GPtr(Arg(c, 3))) : nullptr,
-        GPtr(Arg(c, 4)), uint32_t(Arg(c, 5)), uint32_t(Arg(c, 6)));
+        dst_e ? static_cast<ID3D11Resource*>(dst_e->native) : nullptr, uint32_t(Arg(c, 2)),
+        box, GPtr(Arg(c, 4)), uint32_t(Arg(c, 5)), uint32_t(Arg(c, 6)));
   }
   return 0;
 }
@@ -2709,7 +3269,9 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
          << ",\"rgba\":[" << rgba[0] << "," << rgba[1] << "," << rgba[2] << "," << rgba[3] << "]}";
       RecordFrameEvent(os.str());
     }
-    ctx->ClearRenderTargetView(Unwrap<ID3D11RenderTargetView>(Arg(c, 1)), rgba);
+    auto* rtv = Unwrap<ID3D11RenderTargetView>(Arg(c, 1));
+    if (rtv == g_draw_state.cur_rtv0) g_draw_state.rtv0_untouched = false;
+    ctx->ClearRenderTargetView(rtv, rgba);
   }
   return 0;
 }
@@ -2753,7 +3315,10 @@ HLE64(kD3d11Dll, __d3d_ctx_resolve, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_clear_state, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->ClearState();
+  if (ctx) {
+    g_draw_state = DrawState{};
+    ctx->ClearState();
+  }
   return 0;
 }
 HLE64(kD3d11Dll, __d3d_ctx_flush, kCdecl) {
