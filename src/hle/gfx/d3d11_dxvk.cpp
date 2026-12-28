@@ -15,6 +15,9 @@
 #include <d3dcommon.h>
 #include <dxgi.h>
 #include <wsi/native_sdl3.h>
+#ifdef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
 #ifndef SPEL2_DISABLE_RUNTIME_D3DCOMPILER
 #include <vkd3d_shader.h>
 #endif
@@ -678,6 +681,22 @@ void EnsureWsiEnv() {
   if (!std::getenv("DXVK_WSI_DRIVER")) {
     setenv("DXVK_WSI_DRIVER", "SDL3", 1);
   }
+#ifdef __ANDROID__
+  setenv("DXVK_LOG_PATH", "none", 0);
+#endif
+  if (recomp::OnMainThread()) {
+    recomp::EnsureSdlVideo();
+  }
+#ifdef __ANDROID__
+  static bool vk_loaded = false;
+  if (!vk_loaded) {
+    vk_loaded = true;
+    SDL_Vulkan_LoadLibrary(nullptr);
+    if (!SDL_Vulkan_GetVkGetInstanceProcAddr()) {
+      WarnF("[dxgi] SDL_Vulkan_GetVkGetInstanceProcAddr returned null: %s\n", SDL_GetError());
+    }
+  }
+#endif
 }
 
 gaddr VtblFor(ComKind kind);

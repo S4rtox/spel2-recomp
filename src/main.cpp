@@ -113,6 +113,10 @@ int main(int argc, char** argv)
 
   if (!data_dir.empty()) {
     setenv("XDG_DATA_HOME", data_dir.c_str(), 1);
+    std::filesystem::path state_dir = std::filesystem::path(data_dir) / "spel2";
+    std::error_code ec;
+    std::filesystem::create_directories(state_dir, ec);
+    setenv("DXVK_STATE_CACHE_PATH", state_dir.c_str(), 0);
   }
   if (!dxbc_cache.empty()) {
     setenv("SPEL2_DXBC_CACHE", dxbc_cache.c_str(), 1);
