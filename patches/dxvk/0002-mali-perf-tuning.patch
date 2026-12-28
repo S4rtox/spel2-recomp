@@ -1,3 +1,30 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 0000000..1111111 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -3,7 +3,12 @@
+ #include "d3d11_device.h"
+ #include "d3d11_texture.h"
+ 
++#ifdef __ANDROID__
++constexpr static uint32_t MinFlushIntervalUs = 8000;
++constexpr static uint32_t IncFlushIntervalUs = 2000;
++#else
+ constexpr static uint32_t MinFlushIntervalUs = 750;
+ constexpr static uint32_t IncFlushIntervalUs = 250;
++#endif
+ constexpr static uint32_t MaxPendingSubmits  = 6;
+ 
+@@ -317,7 +322,9 @@ namespace dxvk {
+           UINT                              NumViews,
+           ID3D11RenderTargetView* const*    ppRenderTargetViews,
+           ID3D11DepthStencilView*           pDepthStencilView) {
++#ifndef __ANDROID__
+     FlushImplicit(TRUE);
++#endif
+     
+     D3D11DeviceContext::OMSetRenderTargets(
+       NumViews, ppRenderTargetViews, pDepthStencilView);
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
 index a02df2f..7e1b4a2 100644
 --- a/src/d3d11/d3d11_device.cpp

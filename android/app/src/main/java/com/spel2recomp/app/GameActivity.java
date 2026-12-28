@@ -67,8 +67,36 @@ public class GameActivity extends SDLActivity {
         dxbcCachePath = ensureDxbcCacheExtracted();
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        requestMaxRefreshRate();
         applyImmersiveMode();
         initFmod();
+    }
+
+    private void requestMaxRefreshRate() {
+        try {
+            WindowManager wm = getWindowManager();
+            if (wm == null) return;
+            Display disp = wm.getDefaultDisplay();
+            if (disp == null) return;
+            Display.Mode cur = disp.getMode();
+            Display.Mode best = cur;
+            for (Display.Mode m : disp.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate()) {
+                    best = m;
+                }
+            }
+            if (best != null && best.getModeId() != cur.getModeId()) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredDisplayModeId = best.getModeId();
+                getWindow().setAttributes(lp);
+                Log.i(TAG, "Requested display mode " + best.getPhysicalWidth() + "x"
+                        + best.getPhysicalHeight() + "@" + best.getRefreshRate() + "Hz");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to request max refresh rate: " + t.getMessage());
+        }
     }
 
     @Override
@@ -121,7 +149,13 @@ public class GameActivity extends SDLActivity {
             try (InputStream probe = getAssets().open("dxbc_cache.bin")) {
                 assetLen = probe.available();
             }
-            if (outFile.isFile() && outFile.length() > 0 && (assetLen <= 0 || outFile.length() == assetLen)) {
+            long pkgUpdateTime = 0;
+            try {
+                pkgUpdateTime = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+            } catch (Throwable ignored) {}
+            if (outFile.isFile() && outFile.length() > 0
+                    && (assetLen <= 0 || outFile.length() == assetLen)
+                    && outFile.lastModified() >= pkgUpdateTime) {
                 return outFile.getAbsolutePath();
             }
             try (InputStream in = getAssets().open("dxbc_cache.bin");

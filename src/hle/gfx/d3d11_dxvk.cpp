@@ -1111,11 +1111,15 @@ HLE64(kDxgiDll, __dxgi_adapter_check_iface, kCdecl) {
 #ifdef __ANDROID__
 std::vector<DXGI_MODE_DESC> AndroidDisplayModes(DXGI_FORMAT fmt) {
   int phys_w = 0, phys_h = 0;
+  uint32_t refresh_hz = 60u;
   if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay())) {
     const float d = dm->pixel_density > 0 ? dm->pixel_density : 1.0f;
     phys_w = int(std::lround(float(dm->w) * d));
     phys_h = int(std::lround(float(dm->h) * d));
     if (phys_h > phys_w) std::swap(phys_w, phys_h);
+    if (dm->refresh_rate >= 30.0f) {
+      refresh_hz = uint32_t(std::lround(dm->refresh_rate));
+    }
   }
   int desk_w = 0, desk_h = 0;
   recomp::DesktopSize(&desk_w, &desk_h);
@@ -1161,7 +1165,7 @@ std::vector<DXGI_MODE_DESC> AndroidDisplayModes(DXGI_FORMAT fmt) {
     DXGI_MODE_DESC md{};
     md.Width = w;
     md.Height = h;
-    md.RefreshRate = {60u, 1u};
+    md.RefreshRate = {refresh_hz, 1u};
     md.Format = fmt;
     md.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
     md.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
