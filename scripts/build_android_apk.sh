@@ -77,6 +77,18 @@ if [[ "$BUNDLE_EXE" -eq 1 ]]; then
   cp -f "$SPEL2_EXE" "$ASSETS/Spel2.exe"
 fi
 
+DEBUG_KEYSTORE="$REPO_ROOT/build/android/debug.keystore"
+if [[ ! -f "$DEBUG_KEYSTORE" ]]; then
+  echo "  generating persistent debug keystore at $DEBUG_KEYSTORE"
+  keytool -genkeypair -v \
+    -keystore "$DEBUG_KEYSTORE" \
+    -storepass android \
+    -alias androiddebugkey \
+    -keypass android \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname "CN=Android Debug,O=Android,C=US"
+fi
+
 echo "=== [3/4] Assemble debug APK with Gradle ==="
 gradle --no-daemon -p "$REPO_ROOT/android" assembleDebug
 

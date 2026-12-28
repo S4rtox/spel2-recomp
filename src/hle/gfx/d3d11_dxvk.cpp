@@ -351,6 +351,15 @@ std::atomic<uint64_t> g_prof_map_ns{0};
 std::atomic<uint64_t> g_prof_map_bytes{0};
 std::atomic<uint64_t> g_prof_map_calls{0};
 std::atomic<uint64_t> g_prof_draw_calls{0};
+std::atomic<uint64_t> g_prof_rt_switches{0};
+std::atomic<uint64_t> g_prof_flushes{0};
+std::atomic<uint64_t> g_prof_queries{0};
+std::atomic<uint32_t> g_rt_created_count{0};
+std::atomic<uint32_t> g_rt_max_w{0};
+std::atomic<uint32_t> g_rt_max_h{0};
+#ifdef __ANDROID__
+std::atomic<bool> g_android_fullscreen{false};
+#endif
 uint64_t g_prof_win_start_ns = 0;
 uint64_t g_prof_win_present_ns = 0;
 uint64_t g_prof_win_frames = 0;
@@ -926,9 +935,16 @@ void ReadSwapChainDesc(gaddr va, DXGI_SWAP_CHAIN_DESC* out) {
           (unsigned long long)ws.output_window);
   }
   out->OutputWindow = dxvk::wsi::toHwnd(sdl);
+#ifdef __ANDROID__
+  g_android_fullscreen.store(ws.windowed == 0, std::memory_order_relaxed);
+  out->Windowed = TRUE;
+  out->SwapEffect = DXGI_SWAP_EFFECT(ws.swap_effect);
+  out->Flags = ws.flags & ~uint32_t(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+#else
   out->Windowed = ws.windowed;
   out->SwapEffect = DXGI_SWAP_EFFECT(ws.swap_effect);
   out->Flags = ws.flags;
+#endif
 }
 
 void WriteSwapChainDesc(gaddr va, const DXGI_SWAP_CHAIN_DESC& src, uint64_t guest_hwnd) {
@@ -938,7 +954,11 @@ void WriteSwapChainDesc(gaddr va, const DXGI_SWAP_CHAIN_DESC& src, uint64_t gues
   ws.buffer_usage = src.BufferUsage;
   ws.buffer_count = src.BufferCount;
   ws.output_window = guest_hwnd;
+#ifdef __ANDROID__
+  ws.windowed = g_android_fullscreen.load(std::memory_order_relaxed) ? 0 : 1;
+#else
   ws.windowed = src.Windowed;
+#endif
   ws.swap_effect = uint32_t(src.SwapEffect);
   ws.flags = src.Flags;
   std::memcpy(GPtr(va), &ws, sizeof(ws));
@@ -1281,10 +1301,20 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
       double map_kb = double(g_prof_map_bytes.exchange(0, std::memory_order_relaxed)) / 1024.0 * inv;
       double map_calls = double(g_prof_map_calls.exchange(0, std::memory_order_relaxed)) * inv;
       double draw_calls = double(g_prof_draw_calls.exchange(0, std::memory_order_relaxed)) * inv;
-      std::fprintf(stderr,
-                   "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f)\n",
-                   fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                   present_ms, draw_calls);
+      double rt_switches = double(g_prof_rt_switches.exchange(0, std::memory_order_relaxed)) * inv;
+      double flushes = double(g_prof_flushes.exchange(0, std::memory_order_relaxed)) * inv;
+      double queries = double(g_prof_queries.exchange(0, std::memory_order_relaxed)) * inv;
+      if (flushes > 0.0 || queries > 0.0) {
+        std::fprintf(stderr,
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f flush=%.1f q=%.1f)\n",
+                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                     present_ms, draw_calls, rt_switches, flushes, queries);
+      } else {
+        std::fprintf(stderr,
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f)\n",
+                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                     present_ms, draw_calls, rt_switches);
+      }
       g_prof_win_start_ns = present_t1;
       g_prof_win_present_ns = 0;
       g_prof_win_frames = 0;
@@ -1292,6 +1322,13 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
   }
   uint64_t n = ++g_frame_count;
   if (n == 1) {
+    const uint32_t rt_count = g_rt_created_count.load(std::memory_order_relaxed);
+    if (rt_count > 0) {
+      std::fprintf(stderr, "[d3d11] render targets: %u created, max %ux%u\n",
+                   rt_count,
+                   g_rt_max_w.load(std::memory_order_relaxed),
+                   g_rt_max_h.load(std::memory_order_relaxed));
+    }
     const uint64_t hits = g_shader_cache_hits.load(std::memory_order_relaxed);
     const uint64_t misses = g_shader_cache_misses.load(std::memory_order_relaxed);
     if (hits > 0 || misses > 0) {
@@ -1334,20 +1371,43 @@ HLE64(kDxgiDll, __dxgi_sc_get_buffer, kCdecl) {
 }
 
 HLE64(kDxgiDll, __dxgi_sc_set_fs, kCdecl) {
+#ifdef __ANDROID__
+  g_android_fullscreen.store(int32_t(Arg(c, 1)) != 0, std::memory_order_relaxed);
+  return kSOk;
+#else
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   if (!sc) return kEInvalidArg;
   return uint32_t(sc->SetFullscreenState(int32_t(Arg(c, 1)), Unwrap<IDXGIOutput>(Arg(c, 2))));
+#endif
 }
 
 HLE64(kDxgiDll, __dxgi_sc_get_fs, kCdecl) {
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   if (!sc) return kEInvalidArg;
+#ifdef __ANDROID__
+  const bool fs = g_android_fullscreen.load(std::memory_order_relaxed);
+  if (Arg(c, 1)) Wr32(Arg(c, 1), fs ? 1u : 0u);
+  if (Arg(c, 2)) {
+    if (fs) {
+      IDXGIOutput* target = nullptr;
+      if (SUCCEEDED(sc->GetContainingOutput(&target)) && target) {
+        Wr64(Arg(c, 2), WrapCom(target, ComKind::DxgiOutput));
+      } else {
+        Wr64(Arg(c, 2), 0);
+      }
+    } else {
+      Wr64(Arg(c, 2), 0);
+    }
+  }
+  return kSOk;
+#else
   BOOL fs = FALSE;
   IDXGIOutput* target = nullptr;
   HRESULT hr = sc->GetFullscreenState(Arg(c, 1) ? &fs : nullptr, Arg(c, 2) ? &target : nullptr);
   if (Arg(c, 1)) Wr32(Arg(c, 1), uint32_t(fs));
   if (Arg(c, 2)) Wr64(Arg(c, 2), target ? WrapCom(target, ComKind::DxgiOutput) : 0);
   return uint32_t(hr);
+#endif
 }
 
 HLE64(kDxgiDll, __dxgi_sc_get_desc, kCdecl) {
@@ -1372,10 +1432,14 @@ HLE64(kDxgiDll, __dxgi_sc_resize_buffers, kCdecl) {
 }
 
 HLE64(kDxgiDll, __dxgi_sc_resize_target, kCdecl) {
+#ifdef __ANDROID__
+  return kSOk;
+#else
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   gaddr va = Arg(c, 1);
   if (!sc || !va) return kEInvalidArg;
   return uint32_t(sc->ResizeTarget(reinterpret_cast<const DXGI_MODE_DESC*>(GPtr(va))));
+#endif
 }
 
 HLE64(kDxgiDll, __dxgi_sc_get_output, kCdecl) {
@@ -1605,6 +1669,15 @@ HLE64(kD3d11Dll, __d3d_dev_create_tex2d, kCdecl) {
   }
   ID3D11Texture2D* tex = nullptr;
   HRESULT hr = dev->CreateTexture2D(desc, data_va ? init.data() : nullptr, ppv ? &tex : nullptr);
+  if (SUCCEEDED(hr) && (desc->BindFlags & D3D11_BIND_RENDER_TARGET)) {
+    g_rt_created_count.fetch_add(1, std::memory_order_relaxed);
+    uint32_t cur_w = g_rt_max_w.load(std::memory_order_relaxed);
+    while (desc->Width > cur_w &&
+           !g_rt_max_w.compare_exchange_weak(cur_w, desc->Width, std::memory_order_relaxed)) {}
+    uint32_t cur_h = g_rt_max_h.load(std::memory_order_relaxed);
+    while (desc->Height > cur_h &&
+           !g_rt_max_h.compare_exchange_weak(cur_h, desc->Height, std::memory_order_relaxed)) {}
+  }
   if (ppv) {
     gaddr w = (SUCCEEDED(hr) && tex) ? WrapCom(tex, ComKind::D3dTexture2D) : 0;
     if (w) {
@@ -2422,6 +2495,7 @@ HLE64(kD3d11Dll, __d3d_ctx_end, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_get_data, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return kEInvalidArg;
+  if (ProfileEnabled()) g_prof_queries.fetch_add(1, std::memory_order_relaxed);
   return uint32_t(ctx->GetData(Unwrap<ID3D11Asynchronous>(Arg(c, 1)),
                                Arg(c, 2) ? GPtr(Arg(c, 2)) : nullptr,
                                uint32_t(Arg(c, 3)), uint32_t(Arg(c, 4))));
@@ -2430,6 +2504,7 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
+  if (ProfileEnabled()) g_prof_rt_switches.fetch_add(1, std::memory_order_relaxed);
   RecordMethod("ID3D11DeviceContext::OMSetRenderTargets");
   if (RecordingFrame()) {
     std::ostringstream os;
@@ -2641,7 +2716,10 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_state, kCdecl) {
 }
 HLE64(kD3d11Dll, __d3d_ctx_flush, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
-  if (ctx) ctx->Flush();
+  if (ctx) {
+    if (ProfileEnabled()) g_prof_flushes.fetch_add(1, std::memory_order_relaxed);
+    ctx->Flush();
+  }
   return 0;
 }
 
