@@ -1,0 +1,103 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index a02df2f..7e1b4a2 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1923,7 +1923,11 @@ namespace dxvk {
+     DxvkDeviceFeatures enabled   = {};
+ 
+     enabled.core.features.geometryShader                          = VK_TRUE;
++#ifdef __ANDROID__
++    enabled.core.features.robustBufferAccess                      = VK_FALSE;
++#else
+     enabled.core.features.robustBufferAccess                      = VK_TRUE;
++#endif
+     enabled.core.features.shaderStorageImageWriteWithoutFormat    = VK_TRUE;
+     enabled.core.features.depthBounds                             = supported.core.features.depthBounds;
+ 
+@@ -1935,7 +1939,11 @@ namespace dxvk {
+     enabled.extRobustness2.robustImageAccess2                     = supported.extRobustness2.robustImageAccess2;
+     enabled.extRobustness2.nullDescriptor                         = supported.extRobustness2.nullDescriptor;
+ 
++#ifdef __ANDROID__
++    enabled.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation  = VK_FALSE;
++#else
+     enabled.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation  = supported.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation;
++#endif
+ 
+     enabled.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor      = supported.extVertexAttributeDivisor.vertexAttributeInstanceRateDivisor;
+     enabled.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor  = supported.extVertexAttributeDivisor.vertexAttributeInstanceRateZeroDivisor;
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index c25d837..9f6c1a3 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -70,6 +70,17 @@ namespace dxvk {
+     bool isMultiPlane = (formatProperties->aspectMask & VK_IMAGE_ASPECT_PLANE_0_BIT) != 0;
+     bool isColorFormat = (formatProperties->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+ 
++#ifdef __ANDROID__
++    // Concrete (non-typeless) non-UAV single-sample non-backbuffer D3D11 textures
++    // do not reinterpret view formats (UNORM <-> SRGB). Dropping MUTABLE_FORMAT_BIT
++    // keeps ARM Mali AFBC framebuffer compression active on R8G8B8A8_UNORM/SRGB RTs.
++    if (!isTypeless && !isMultiPlane
++     && !(m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
++     && !(DxgiUsage & DXGI_USAGE_BACK_BUFFER)
++     && imageInfo.sampleCount == VK_SAMPLE_COUNT_1_BIT)
++      isMutable = false;
++#endif
++
+     if (isMutable && (isColorFormat || isMultiPlane)) {
+       imageInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+ 
+diff --git a/src/dxbc/dxbc_options.cpp b/src/dxbc/dxbc_options.cpp
+index 49da8b3..e1c9d0a 100644
+--- a/src/dxbc/dxbc_options.cpp
++++ b/src/dxbc/dxbc_options.cpp
+@@ -27,10 +27,14 @@ namespace dxvk {
+      && (devInfo.coreSubgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
+     useDemoteToHelperInvocation
+       = (devFeatures.extShaderDemoteToHelperInvocation.shaderDemoteToHelperInvocation);
++#ifdef __ANDROID__
++    useSubgroupOpsForEarlyDiscard = false;
++#else
+     useSubgroupOpsForEarlyDiscard
+       = (devInfo.coreSubgroup.subgroupSize >= 4)
+      && (devInfo.coreSubgroup.supportedStages     & VK_SHADER_STAGE_FRAGMENT_BIT)
+      && (devInfo.coreSubgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
++#endif
+     useSdivForBufferIndex
+       = adapter->matchesDriver(DxvkGpuVendor::Nvidia, VK_DRIVER_ID_NVIDIA_PROPRIETARY_KHR, 0, 0);
+     
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 7f8a1e2..3c9d0b1 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -1,6 +1,19 @@
++#include <atomic>
++
+ #include "dxvk_cmdlist.h"
+ #include "dxvk_device.h"
+ 
++#ifdef __ANDROID__
++namespace {
++  std::atomic<uint64_t> g_dxvk_queue_submits{0};
++}
++
++extern "C" __attribute__((visibility("default")))
++uint64_t dxvk_android_get_queue_submit_count() {
++  return g_dxvk_queue_submits.load(std::memory_order_relaxed);
++}
++#endif
++
+ namespace dxvk {
+     
+   DxvkCommandList::DxvkCommandList(DxvkDevice* device)
+@@ -204,6 +217,9 @@ namespace dxvk {
+     submitInfo.signalSemaphoreCount = info.wakeCount;
+     submitInfo.pSignalSemaphores    = info.wakeSync;
+     
++#ifdef __ANDROID__
++    g_dxvk_queue_submits.fetch_add(1, std::memory_order_relaxed);
++#endif
+     return m_vkd->vkQueueSubmit(queue, 1, &submitInfo, fence);
+   }
+   

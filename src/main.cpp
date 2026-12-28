@@ -128,9 +128,13 @@ int main(int argc, char** argv)
       std::ofstream conf(conf_path, std::ios::trunc);
       if (conf) {
         conf << "dxvk.numCompilerThreads = 2\n"
+                "dxvk.useRawSsbo = True\n"
                 "dxgi.numBackBuffers = 3\n"
                 "dxgi.maxFrameLatency = 2\n"
-                "d3d11.relaxedBarriers = True\n";
+                "d3d11.relaxedBarriers = True\n"
+                "d3d11.ignoreGraphicsBarriers = True\n"
+                "d3d11.floatControls = False\n"
+                "d3d11.invariantPosition = False\n";
         conf.close();
         setenv("DXVK_CONFIG_FILE", conf_path.c_str(), 0);
         std::fprintf(stderr, "[android] DXVK_CONFIG_FILE=%s\n", conf_path.c_str());

@@ -17,6 +17,7 @@
 #include <wsi/native_sdl3.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_vulkan.h>
+#include <dlfcn.h>
 #endif
 #ifndef SPEL2_DISABLE_RUNTIME_D3DCOMPILER
 #include <vkd3d_shader.h>
@@ -352,6 +353,7 @@ std::atomic<uint64_t> g_prof_map_bytes{0};
 std::atomic<uint64_t> g_prof_map_calls{0};
 std::atomic<uint64_t> g_prof_draw_calls{0};
 std::atomic<uint64_t> g_prof_rt_switches{0};
+std::atomic<uint64_t> g_prof_clears{0};
 std::atomic<uint64_t> g_prof_flushes{0};
 std::atomic<uint64_t> g_prof_queries{0};
 std::atomic<uint32_t> g_rt_created_count{0};
@@ -359,6 +361,18 @@ std::atomic<uint32_t> g_rt_max_w{0};
 std::atomic<uint32_t> g_rt_max_h{0};
 #ifdef __ANDROID__
 std::atomic<bool> g_android_fullscreen{false};
+uint64_t g_prof_prev_submits = 0;
+
+uint64_t DxvkQueueSubmitCount() {
+  using Fn = uint64_t (*)();
+  static const Fn fn = []() -> Fn {
+    void* h = dlopen("libdxvk_d3d11.so", RTLD_NOLOAD | RTLD_LAZY);
+    void* sym = h ? dlsym(h, "dxvk_android_get_queue_submit_count") : nullptr;
+    if (!sym) sym = dlsym(RTLD_DEFAULT, "dxvk_android_get_queue_submit_count");
+    return reinterpret_cast<Fn>(sym);
+  }();
+  return fn ? fn() : 0ull;
+}
 #endif
 uint64_t g_prof_win_start_ns = 0;
 uint64_t g_prof_win_present_ns = 0;
@@ -1286,7 +1300,12 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
   HRESULT hr = sc->Present(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
   if (ProfileEnabled()) {
     uint64_t present_t1 = NowNs();
-    if (g_prof_win_start_ns == 0) g_prof_win_start_ns = present_t0;
+    if (g_prof_win_start_ns == 0) {
+      g_prof_win_start_ns = present_t0;
+#ifdef __ANDROID__
+      g_prof_prev_submits = DxvkQueueSubmitCount();
+#endif
+    }
     g_prof_win_present_ns += (present_t1 - present_t0);
     if (++g_prof_win_frames >= 60 ||
         (present_t1 - g_prof_win_start_ns) >= 1000000000ull) {
@@ -1302,19 +1321,37 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
       double map_calls = double(g_prof_map_calls.exchange(0, std::memory_order_relaxed)) * inv;
       double draw_calls = double(g_prof_draw_calls.exchange(0, std::memory_order_relaxed)) * inv;
       double rt_switches = double(g_prof_rt_switches.exchange(0, std::memory_order_relaxed)) * inv;
+      double clears = double(g_prof_clears.exchange(0, std::memory_order_relaxed)) * inv;
       double flushes = double(g_prof_flushes.exchange(0, std::memory_order_relaxed)) * inv;
       double queries = double(g_prof_queries.exchange(0, std::memory_order_relaxed)) * inv;
+#ifdef __ANDROID__
+      const uint64_t cur_submits = DxvkQueueSubmitCount();
+      double submits = double(cur_submits - g_prof_prev_submits) * inv;
+      g_prof_prev_submits = cur_submits;
       if (flushes > 0.0 || queries > 0.0) {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f flush=%.1f q=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f submits=%.1f flush=%.1f q=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, flushes, queries);
+                     present_ms, draw_calls, rt_switches, clears, submits, flushes, queries);
       } else {
         std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f)\n",
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f submits=%.1f)\n",
                      fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches);
+                     present_ms, draw_calls, rt_switches, clears, submits);
       }
+#else
+      if (flushes > 0.0 || queries > 0.0) {
+        std::fprintf(stderr,
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f flush=%.1f q=%.1f)\n",
+                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                     present_ms, draw_calls, rt_switches, clears, flushes, queries);
+      } else {
+        std::fprintf(stderr,
+                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f)\n",
+                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                     present_ms, draw_calls, rt_switches, clears);
+      }
+#endif
       g_prof_win_start_ns = present_t1;
       g_prof_win_present_ns = 0;
       g_prof_win_frames = 0;
@@ -2659,6 +2696,7 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx && Arg(c, 2)) {
+    if (ProfileEnabled()) g_prof_clears.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::ClearRenderTargetView");
     auto* rgba = reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2)));
     if (RecordingFrame()) {

@@ -19,3 +19,15 @@ pinned tag `native-1.9.2b` (`c8dc91fabd00cac11d697ccf07426e798393cd40`) by
     `shaderClipDistance`, `shaderCullDistance`, `fillModeNonSolid`, `multiViewport`)
   - ARM64 `yield` / `__builtin_ctz` guards, bad mip/layer image-view range guard,
     and `-fvisibility=hidden -fvisibility-inlines-hidden`
+
+## `0002-mali-perf-tuning.patch`
+- **Local patch** (Android-only `#ifdef __ANDROID__` guards):
+  - Drops `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` on concrete (non-typeless),
+    non-UAV, single-sample, non-backbuffer D3D11 textures so ARM Mali AFBC
+    compression stays enabled on `R8G8B8A8_UNORM`/`SRGB` render targets while
+    preserving `DXGI_USAGE_BACK_BUFFER` mutability (Spelunky 2 creates an SRGB
+    RTV on the UNORM swapchain backbuffer).
+  - Disables `robustBufferAccess`, `shaderDemoteToHelperInvocation`, and
+    `useSubgroupOpsForEarlyDiscard` for faster fragment execution on Mali.
+  - Exports `dxvk_android_get_queue_submit_count()` from `dxvk_cmdlist.cpp`
+    so `[profile]` can report `submits=` (`vkQueueSubmit` calls per frame).
