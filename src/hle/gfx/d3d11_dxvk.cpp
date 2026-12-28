@@ -15,7 +15,11 @@
 #include <d3dcommon.h>
 #include <dxgi.h>
 #include <wsi/native_sdl3.h>
+#ifndef SPEL2_DISABLE_RUNTIME_D3DCOMPILER
 #include <vkd3d_shader.h>
+#endif
+
+#include "shaders/dxbc_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -288,6 +292,42 @@ inline bool VerboseShaders() {
     return e && *e && std::strcmp(e, "0") != 0;
   }();
   return enabled;
+}
+
+inline bool NoRuntimeD3dCompiler() {
+#ifdef SPEL2_DISABLE_RUNTIME_D3DCOMPILER
+  return true;
+#else
+  static const bool disabled = [] {
+    const char* e = std::getenv("SPEL2_NO_RUNTIME_D3DCOMPILER");
+    return e && *e && std::strcmp(e, "0") != 0;
+  }();
+  return disabled;
+#endif
+}
+
+std::atomic<uint64_t> g_shader_cache_hits{0};
+std::atomic<uint64_t> g_shader_cache_misses{0};
+
+const spel2::DxbcCache& GetDxbcCache() {
+  static const spel2::DxbcCache cache = [] {
+    spel2::DxbcCache c;
+    std::vector<std::string> candidates;
+    if (const char* e = std::getenv("SPEL2_DXBC_CACHE"); e && *e) {
+      candidates.emplace_back(e);
+    }
+    candidates.emplace_back("build/shaders/dxbc_cache.bin");
+    candidates.emplace_back("dxbc_cache.bin");
+    for (const auto& path : candidates) {
+      if (c.LoadFromFile(path)) {
+        std::fprintf(stderr, "[d3dcompiler] loaded DXBC shader cache: %s (%zu entries)\n",
+                     path.c_str(), c.EntryCount());
+        break;
+      }
+    }
+    return c;
+  }();
+  return cache;
 }
 
 inline uint64_t NowNs() {
@@ -1105,6 +1145,14 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
     }
   }
   uint64_t n = ++g_frame_count;
+  if (n == 1) {
+    const uint64_t hits = g_shader_cache_hits.load(std::memory_order_relaxed);
+    const uint64_t misses = g_shader_cache_misses.load(std::memory_order_relaxed);
+    if (hits > 0 || misses > 0) {
+      std::fprintf(stderr, "[d3dcompiler] shader cache summary: %llu hits, %llu misses\n",
+                   (unsigned long long)hits, (unsigned long long)misses);
+    }
+  }
   if (ManifestActive() && n == ManifestTargetFrame()) {
     WriteManifest(n);
   }
@@ -2751,15 +2799,55 @@ HLE64(kCompilerDll, D3DCompile, 11) {
   std::string target = GStr(target_va);
   std::string src_name = src_name_va ? GStr(src_name_va) : "shader.hlsl";
 
-  std::vector<vkd3d_shader_macro> macros;
+  std::vector<std::pair<std::string, std::string>> macro_pairs;
   if (defines_va) {
     for (size_t i = 0; i < 256; ++i) {
       WinD3dShaderMacro wm{};
       std::memcpy(&wm, GPtr(defines_va + i * sizeof(wm)), sizeof(wm));
       if (!wm.name) break;
-      macros.push_back({reinterpret_cast<const char*>(GPtr(wm.name)),
-                        wm.definition ? reinterpret_cast<const char*>(GPtr(wm.definition)) : ""});
+      macro_pairs.emplace_back(
+          reinterpret_cast<const char*>(GPtr(wm.name)),
+          wm.definition ? reinterpret_cast<const char*>(GPtr(wm.definition)) : "");
     }
+  }
+
+  const void* src_ptr = GPtr(src_va);
+  const uint64_t src_hash = spel2::HashHlslSource(src_ptr, src_size);
+  const uint64_t cache_key = spel2::ComputeShaderCacheKey(src_hash, entry, target, macro_pairs);
+  if (const auto* cached = GetDxbcCache().Find(cache_key)) {
+    g_shader_cache_hits.fetch_add(1, std::memory_order_relaxed);
+    gaddr blob = WrapBlob(cached->data(), cached->size());
+    if (ManifestActive()) {
+      RecordMethod("d3dcompiler_47!D3DCompile");
+      std::lock_guard<std::recursive_mutex> l(g_mu);
+      auto it = g_by_guest.find(blob);
+      if (it != g_by_guest.end() && it->second->blob_buf) {
+        g_blob_shader_meta[it->second->blob_buf] = {
+            entry, target, cached->size(), Fnv1a64(cached->data(), cached->size())};
+      }
+    }
+    Wr64(pp_code, blob);
+    if (VerboseShaders()) {
+      std::fprintf(stderr, "[d3dcompiler] D3DCompile(%s, %s, %s) -> %zu bytes DXBC [CACHE HIT]\n",
+                   src_name.c_str(), entry.c_str(), target.c_str(), cached->size());
+    }
+    return kSOk;
+  }
+
+  g_shader_cache_misses.fetch_add(1, std::memory_order_relaxed);
+  if (NoRuntimeD3dCompiler()) {
+    std::fprintf(stderr,
+                 "[d3dcompiler] CACHE MISS (%s, %s, %s, src_size=%zu, src_hash=0x%016llx) with runtime D3DCompile disabled\n",
+                 src_name.c_str(), entry.c_str(), target.c_str(), src_size,
+                 static_cast<unsigned long long>(src_hash));
+    return kEFail;
+  }
+
+#ifndef SPEL2_DISABLE_RUNTIME_D3DCOMPILER
+  std::vector<vkd3d_shader_macro> macros;
+  macros.reserve(macro_pairs.size());
+  for (const auto& [name, def] : macro_pairs) {
+    macros.push_back({name.c_str(), def.c_str()});
   }
 
   vkd3d_shader_preprocess_info preproc{};
@@ -2777,7 +2865,7 @@ HLE64(kCompilerDll, D3DCompile, 11) {
   vkd3d_shader_compile_info info{};
   info.type = VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO;
   info.next = &hlsl;
-  info.source.code = GPtr(src_va);
+  info.source.code = src_ptr;
   info.source.size = src_size;
   info.source_type = VKD3D_SHADER_SOURCE_HLSL;
   info.target_type = VKD3D_SHADER_TARGET_DXBC_TPF;
@@ -2816,6 +2904,9 @@ HLE64(kCompilerDll, D3DCompile, 11) {
   }
   vkd3d_shader_free_shader_code(&out_code);
   return kSOk;
+#else
+  return kEFail;
+#endif
 }
 
 }  // namespace

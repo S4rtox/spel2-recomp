@@ -69,12 +69,20 @@ if [[ -f "$SPEL2_EXE" ]]; then
       -DRECOMP_LLVM_ROOT="$LLVM_ROOT" \
       -DFETCHCONTENT_SOURCE_DIR_COREMATH="$REPO_ROOT/$COREMATH_DIR"
   fi
-  cmake --build "$BUILD_DIR" --target spel2_recomp -j "$BUILD_JOBS"
+  cmake --build "$BUILD_DIR" --target spel2_precompile_dxbc spel2_recomp -j "$BUILD_JOBS"
   SPEL2_BIN="$BUILD_DIR/spel2_recomp"
+  DXBC_TOOL="$BUILD_DIR/spel2_precompile_dxbc"
+  DXBC_CACHE="build/shaders/dxbc_cache.bin"
   if [[ ! -x "$SPEL2_BIN" ]]; then
     echo "ERROR: $SPEL2_BIN not built or not executable" >&2
     exit 1
   fi
+  if [[ ! -x "$DXBC_TOOL" ]]; then
+    echo "ERROR: $DXBC_TOOL not built or not executable" >&2
+    exit 1
+  fi
+  echo "Precompiling DXBC shader cache (in-memory HLSL -> $DXBC_CACHE):"
+  python3 scripts/precompile_shaders.py --exe "$SPEL2_EXE" --tool "$DXBC_TOOL" --out "$DXBC_CACHE"
   echo "Binary check:"
   FILE_INFO="$(file "$SPEL2_BIN")"
   echo "  $FILE_INFO"
@@ -90,15 +98,20 @@ if [[ -f "$SPEL2_EXE" ]]; then
   fi
   echo "  ldd: all shared libraries resolved"
 
-  echo "Headless boot check (must present 5 frames via dxvk-native + Lavapipe):"
-  BOOT_LOG="$(timeout 90s xvfb-run -a env DXVK_LOG_PATH=none SPEL2_MAX_FRAMES=5 DXVK_WSI_DRIVER=SDL3 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy SPEL2_BACKGROUND=1 "$SPEL2_BIN" --game-dir "$(dirname "$SPEL2_EXE")" 2>&1)"
+  echo "Headless boot check (must present 5 frames via dxvk-native + Lavapipe using DXBC cache only):"
+  BOOT_LOG="$(timeout 90s xvfb-run -a env DXVK_LOG_PATH=none SPEL2_DXBC_CACHE="$DXBC_CACHE" SPEL2_NO_RUNTIME_D3DCOMPILER=1 SPEL2_MAX_FRAMES=5 DXVK_WSI_DRIVER=SDL3 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy SPEL2_BACKGROUND=1 "$SPEL2_BIN" --game-dir "$(dirname "$SPEL2_EXE")" 2>&1)"
   echo "$BOOT_LOG" | grep -E '^\[|^warning:|^FATAL:' | tail -n 40 || true
+  if ! echo "$BOOT_LOG" | grep -q '\[d3dcompiler\] shader cache summary: 198 hits, 0 misses'; then
+    echo "ERROR: headless boot did not achieve 198/198 DXBC shader cache hits" >&2
+    echo "$BOOT_LOG" | tail -n 80 >&2
+    exit 1
+  fi
   if ! echo "$BOOT_LOG" | grep -q '\[dxgi\] Present frame 5'; then
     echo "ERROR: headless boot did not present 5 frames" >&2
     echo "$BOOT_LOG" | tail -n 80 >&2
     exit 1
   fi
-  echo "  headless boot: presented 5 frames cleanly via dxvk-native"
+  echo "  headless boot: 198/198 DXBC cache hits & presented 5 frames cleanly via dxvk-native"
 else
   echo "SKIP: $SPEL2_EXE not mounted (CI / no-game mode)"
 fi

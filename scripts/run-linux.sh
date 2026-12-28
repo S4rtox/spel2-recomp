@@ -81,9 +81,18 @@ if [[ ! -f "$REPO_ROOT/build/fmod_linux/api/studio/lib/x86_64/libfmodstudio.so" 
   "$REPO_ROOT/scripts/dk" dev ./scripts/prepare_fmod.sh
 fi
 
-# Ensure spel2_recomp is built.
+# Ensure spel2_recomp and precompiled DXBC shader cache are built.
 if [[ ! -x "$REPO_ROOT/build/dev/spel2_recomp" ]]; then
-  "$REPO_ROOT/scripts/dk" dev cmake --build build/dev --target spel2_recomp -j "$(nproc)"
+  "$REPO_ROOT/scripts/dk" dev cmake --build build/dev --target spel2_precompile_dxbc spel2_recomp -j "$(nproc)"
+fi
+if [[ ! -f "$REPO_ROOT/build/shaders/dxbc_cache.bin" ]]; then
+  if [[ ! -x "$REPO_ROOT/build/dev/spel2_precompile_dxbc" ]]; then
+    "$REPO_ROOT/scripts/dk" dev cmake --build build/dev --target spel2_precompile_dxbc -j "$(nproc)"
+  fi
+  "$REPO_ROOT/scripts/dk" dev python3 scripts/precompile_shaders.py \
+    --exe /input/spelunky2/Spel2.exe \
+    --tool build/dev/spel2_precompile_dxbc \
+    --out build/shaders/dxbc_cache.bin
 fi
 
 HOST_UID="$(id -u)"
@@ -98,6 +107,7 @@ DOCKER_ARGS=(
   -e "XDG_CACHE_HOME=/cache/xdg"
   -e "DXVK_WSI_DRIVER=SDL3"
   -e "DXVK_LOG_PATH=none"
+  -e "SPEL2_DXBC_CACHE=build/shaders/dxbc_cache.bin"
   -v "$REPO_ROOT:/workspace"
   -v "$GAME_DIR:/input/spelunky2:ro"
   -v "$FMOD_DIR:/input/fmod:ro"

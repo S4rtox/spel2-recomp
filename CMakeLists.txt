@@ -7,9 +7,22 @@ enable_testing()
 
 option(SPEL2_FAST_FP "Use native IEEE-754 hardware FP fast path for lifted SSE code" ON)
 option(SPEL2_THIN_LTO "Build spel2_lifted and spel2_recomp with ThinLTO (-flto=thin) and -O3" ON)
+option(SPEL2_DISABLE_RUNTIME_D3DCOMPILER "Disable runtime libvkd3d-shader fallback (require precompiled DXBC cache)" OFF)
 
 set(SWARC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/swarc_src" CACHE PATH "Patched SwARc source directory")
 add_subdirectory("${SWARC_DIR}" swarc)
+
+if(NOT CMAKE_CROSSCOMPILING)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
+  add_executable(spel2_precompile_dxbc
+    src/shaders/precompile_dxbc.cpp
+    src/shaders/dxbc_cache.cpp
+  )
+  target_include_directories(spel2_precompile_dxbc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_features(spel2_precompile_dxbc PRIVATE cxx_std_20)
+  target_link_libraries(spel2_precompile_dxbc PRIVATE PkgConfig::VKD3D_SHADER)
+endif()
 
 set(SPEL2_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated" CACHE PATH "Lifted C++ directory")
 recomp_add_lifted(spel2_lifted "${SPEL2_GENERATED_DIR}")
@@ -21,7 +34,9 @@ if(TARGET spel2_lifted)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(DXVK_D3D11 REQUIRED IMPORTED_TARGET dxvk-d3d11)
   pkg_check_modules(DXVK_DXGI REQUIRED IMPORTED_TARGET dxvk-dxgi)
-  pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
+  if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+    pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
+  endif()
 
   add_executable(spel2_recomp
     src/main.cpp
@@ -37,10 +52,14 @@ if(TARGET spel2_lifted)
     src/hle/fmod_bridge.cpp
     src/hle/input_sdl3.cpp
     src/hle/gfx/d3d11_dxvk.cpp
+    src/shaders/dxbc_cache.cpp
     $<TARGET_OBJECTS:spel2_lifted>
   )
   target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_compile_features(spel2_recomp PRIVATE cxx_std_20)
+  if(SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+    target_compile_definitions(spel2_recomp PRIVATE SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1)
+  endif()
   if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     find_program(SPEL2_LLD ld.lld)
     if(SPEL2_LLD)
@@ -55,8 +74,10 @@ if(TARGET spel2_lifted)
     recomp_dbghelp
     PkgConfig::DXVK_D3D11
     PkgConfig::DXVK_DXGI
-    PkgConfig::VKD3D_SHADER
   )
+  if(NOT SPEL2_DISABLE_RUNTIME_D3DCOMPILER)
+    target_link_libraries(spel2_recomp PRIVATE PkgConfig::VKD3D_SHADER)
+  endif()
   # Keep HLE registrar static initializers in linked shared libraries.
   if(NOT APPLE)
     target_link_options(spel2_recomp PRIVATE "LINKER:--no-as-needed")
