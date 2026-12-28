@@ -259,6 +259,7 @@ struct ComEntry {
   // Metadata for provably-safe auto DiscardView (LOAD_OP_DONT_CARE).
   uint32_t rtv_w = 0;
   uint32_t rtv_h = 0;
+  bool rtv_just_cleared = false;
   bool blend_full_overwrite = false;
   bool ds_disabled = false;
   bool rs_no_scissor = false;
@@ -843,6 +844,7 @@ inline void ClearGuestComHeader(gaddr self) {
 
 struct DrawState {
   uint32_t cur_num_rtvs = 0;
+  ComEntry* cur_rtv0_entry = nullptr;
   ID3D11RenderTargetView* cur_rtv0 = nullptr;
   uint32_t cur_rtv0_w = 0;
   uint32_t cur_rtv0_h = 0;
@@ -853,6 +855,8 @@ struct DrawState {
   bool rs_no_scissor = true;          // D3D11 default RS: scissor disabled
   uint32_t num_vps = 0;
   D3D11_VIEWPORT vp0{};
+  uint32_t num_scissors = 0;
+  D3D11_RECT scissor0{};
   bool vs_ndc_passthrough = false;
   bool ps_no_discard = false;
   int32_t il_pos_offset = -1;
@@ -1097,7 +1101,8 @@ bool CoversFullNdc(D3D11_PRIMITIVE_TOPOLOGY topo, uint32_t count,
       if (ci < 0) return false;
       m1 |= (1u << ci);
     }
-    return (m0 | m1) == 0xFu && m0 != m1;
+    return __builtin_popcount(m0) == 3 && __builtin_popcount(m1) == 3 &&
+           (m0 | m1) == 0xFu && m0 != m1;
   }
   return false;
 }
@@ -1112,7 +1117,14 @@ void MaybeDiscardRtvBeforeDraw(ID3D11DeviceContext* ctx, bool indexed,
   if (ds.cur_num_rtvs != 1 || !ds.cur_rtv0 || ds.cur_rtv0_w == 0 || ds.cur_rtv0_h == 0) return;
   if (!ds.blend_full_overwrite) return;
   if (ds.cur_dsv != nullptr && !ds.ds_disabled) return;
-  if (!ds.rs_no_scissor) return;
+  if (!ds.rs_no_scissor) {
+    if (ds.num_scissors < 1 ||
+        ds.scissor0.left > 0 || ds.scissor0.top > 0 ||
+        ds.scissor0.right < int32_t(ds.cur_rtv0_w) ||
+        ds.scissor0.bottom < int32_t(ds.cur_rtv0_h)) {
+      return;
+    }
+  }
   if (ds.num_vps < 1 ||
       ds.vp0.TopLeftX > 0.0f || ds.vp0.TopLeftY > 0.0f ||
       ds.vp0.TopLeftX + ds.vp0.Width < float(ds.cur_rtv0_w) ||
@@ -1201,7 +1213,8 @@ void MaybeDiscardRtvBeforeDraw(ID3D11DeviceContext* ctx, bool indexed,
 
 void ClearDrawStateEntry(ComEntry* e) {
   if (!e) return;
-  if (e->native == g_draw_state.cur_rtv0) {
+  if (e->native == g_draw_state.cur_rtv0 || e == g_draw_state.cur_rtv0_entry) {
+    g_draw_state.cur_rtv0_entry = nullptr;
     g_draw_state.cur_rtv0 = nullptr;
     g_draw_state.cur_rtv0_w = 0;
     g_draw_state.cur_rtv0_h = 0;
@@ -2436,10 +2449,17 @@ HLE64(kD3d11Dll, __d3d_dev_create_blend, kCdecl) {
     gaddr w = (SUCCEEDED(hr) && s) ? WrapCom(s, ComKind::D3dBlendState) : 0;
     if (w) {
       if (ComEntry* e = EntryFast(w)) {
+        const auto& rt = desc->RenderTarget[0];
+        const bool rgb_over = (rt.BlendOp == D3D11_BLEND_OP_ADD &&
+                               rt.SrcBlend == D3D11_BLEND_ONE &&
+                               rt.DestBlend == D3D11_BLEND_ZERO);
+        const bool a_over = (rt.BlendOpAlpha == D3D11_BLEND_OP_ADD &&
+                             rt.SrcBlendAlpha == D3D11_BLEND_ONE &&
+                             rt.DestBlendAlpha == D3D11_BLEND_ZERO);
         e->blend_full_overwrite =
             !desc->AlphaToCoverageEnable &&
-            !desc->RenderTarget[0].BlendEnable &&
-            (desc->RenderTarget[0].RenderTargetWriteMask & 0xFu) == 0xFu;
+            (rt.RenderTargetWriteMask & 0xFu) == 0xFu &&
+            (!rt.BlendEnable || (rgb_over && a_over));
       }
     }
     Wr64(ppv, w);
@@ -3075,11 +3095,18 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
   g_draw_state.cur_dsv = dsv;
   if (num == 1 && rtvs_va && rtvs.data[0]) {
     ComEntry* r0 = EntryFast(Rd64(rtvs_va));
+    g_draw_state.cur_rtv0_entry = r0;
     g_draw_state.cur_rtv0 = rtvs.data[0];
     g_draw_state.cur_rtv0_w = r0 ? r0->rtv_w : 0u;
     g_draw_state.cur_rtv0_h = r0 ? r0->rtv_h : 0u;
-    g_draw_state.rtv0_untouched = (r0 != nullptr && r0->rtv_w > 0 && r0->rtv_h > 0);
+    if (r0 && r0->rtv_just_cleared) {
+      r0->rtv_just_cleared = false;
+      g_draw_state.rtv0_untouched = false;
+    } else {
+      g_draw_state.rtv0_untouched = (r0 != nullptr && r0->rtv_w > 0 && r0->rtv_h > 0);
+    }
   } else {
+    g_draw_state.cur_rtv0_entry = nullptr;
     g_draw_state.cur_rtv0 = nullptr;
     g_draw_state.cur_rtv0_w = 0;
     g_draw_state.cur_rtv0_h = 0;
@@ -3183,6 +3210,8 @@ HLE64(kD3d11Dll, __d3d_ctx_rs_set_scissor, kCdecl) {
     RecordMethod("ID3D11DeviceContext::RSSetScissorRects");
     uint32_t count = uint32_t(Arg(c, 1));
     auto* rects = Arg(c, 2) ? reinterpret_cast<const D3D11_RECT*>(GPtr(Arg(c, 2))) : nullptr;
+    g_draw_state.num_scissors = (rects ? count : 0u);
+    if (count > 0 && rects) g_draw_state.scissor0 = rects[0];
     if (RecordingFrame() && count && rects) {
       std::ostringstream os;
       os << "{\"op\":\"RSSetScissorRects\",\"l\":" << rects[0].left
@@ -3269,7 +3298,9 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
          << ",\"rgba\":[" << rgba[0] << "," << rgba[1] << "," << rgba[2] << "," << rgba[3] << "]}";
       RecordFrameEvent(os.str());
     }
-    auto* rtv = Unwrap<ID3D11RenderTargetView>(Arg(c, 1));
+    ComEntry* rtv_e = EntryFast(Arg(c, 1));
+    auto* rtv = rtv_e ? static_cast<ID3D11RenderTargetView*>(rtv_e->native) : nullptr;
+    if (rtv_e) rtv_e->rtv_just_cleared = true;
     if (rtv == g_draw_state.cur_rtv0) g_draw_state.rtv0_untouched = false;
     ctx->ClearRenderTargetView(rtv, rgba);
   }
