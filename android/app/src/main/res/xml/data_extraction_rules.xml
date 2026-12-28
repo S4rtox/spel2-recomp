@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="game/" />
+        <exclude domain="file" path="dxbc_cache.bin" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="game/" />
+        <exclude domain="file" path="dxbc_cache.bin" />
+    </device-transfer>
+</data-extraction-rules>

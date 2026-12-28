@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.spel2recomp.app'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.spel2recomp.app'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0-m6'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            java.srcDirs = [
+                'src/main/java',
+                '../../build/android/src/SDL/android-project/app/src/main/java'
+            ]
+            jniLibs.srcDirs = ['../../build/android/apk_stage/jniLibs']
+            assets.srcDirs = ['../../build/android/apk_stage/assets']
+        }
+    }
+
+    androidResources {
+        noCompress += ['bin', 'exe']
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+}
+
+dependencies {
+    def fmodJar = file('../../build/fmod_android/api/core/lib/fmod.jar')
+    if (fmodJar.exists()) {
+        implementation files(fmodJar)
+    }
+}

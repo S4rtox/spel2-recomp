@@ -37,3 +37,9 @@ __pycache__/
 .ccache/
 compile_commands.json
 .DS_Store
+
+# Android Gradle outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
