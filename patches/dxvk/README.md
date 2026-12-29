@@ -31,3 +31,26 @@ pinned tag `native-1.9.2b` (`c8dc91fabd00cac11d697ccf07426e798393cd40`) by
     `useSubgroupOpsForEarlyDiscard` for faster fragment execution on Mali.
   - Exports `dxvk_android_get_queue_submit_count()` from `dxvk_cmdlist.cpp`
     so `[profile]` can report `submits=` (`vkQueueSubmit` calls per frame).
+
+## `0003-android-surface-lifecycle.patch`
+- **Local patch** (`#ifdef __ANDROID__` guards):
+  - Handles Android surface loss / recreation cleanly across pause/resume
+    (`invalidateSurface()`, recreating swapchain on `VK_ERROR_SURFACE_LOST_KHR`,
+    `VK_ERROR_OUT_OF_DATE_KHR`, and `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`).
+  - Uses bounded `vkAcquireNextImageKHR` timeouts (100 ms) on Android so
+    backgrounded/paused surfaces do not deadlock the render thread.
+
+## `0004-android-fl11-compat.patch`
+- **Local patch** (`#ifdef __ANDROID__` guards):
+  - Logs any unsupported required Vulkan features in
+    `D3D11Device::CheckFeatureLevelSupport()` when probing a feature level fails.
+  - Relaxes unused Vulkan features from `VK_TRUE` to
+    `supported.core.features.<name>` (`geometryShader`,
+    `shaderStorageImageWriteWithoutFormat`, `depthBiasClamp`,
+    `sampleRateShading`, `occlusionQueryPrecise`, `shaderImageGatherExtended`,
+    `dualSrcBlend`, `imageCubeArray`, `drawIndirectFirstInstance`,
+    `fragmentStoresAndAtomics`, `multiDrawIndirect`, and `tessellationShader`)
+    so Mali Valhall / mid-range mobile GPUs (e.g., Mali-G615 MC2) pass
+    `D3D_FEATURE_LEVEL_11_0` without affecting GPUs that expose all features.
+  - Forces `m_depthBias.depthBiasClamp = 0.0f` in `D3D11RasterizerState` when
+    the `depthBiasClamp` feature is disabled.

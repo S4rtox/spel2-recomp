@@ -1,0 +1,166 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 157aecd..ae1ae66 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1908,8 +1908,51 @@ namespace dxvk {
+     const DxvkDeviceFeatures features
+       = GetDeviceFeatures(adapter, featureLevel);
+     
+-    if (!adapter->checkFeatureSupport(features))
++    if (!adapter->checkFeatureSupport(features)) {
++#ifdef __ANDROID__
++      const DxvkDeviceFeatures supported = adapter->features();
++      std::string missing;
++      auto check = [&] (const char* name, VkBool32 req, VkBool32 sup) {
++        if (req && !sup) {
++          if (!missing.empty()) missing += ", ";
++          missing += name;
++        }
++      };
++      check("robustBufferAccess", features.core.features.robustBufferAccess, supported.core.features.robustBufferAccess);
++      check("fullDrawIndexUint32", features.core.features.fullDrawIndexUint32, supported.core.features.fullDrawIndexUint32);
++      check("imageCubeArray", features.core.features.imageCubeArray, supported.core.features.imageCubeArray);
++      check("independentBlend", features.core.features.independentBlend, supported.core.features.independentBlend);
++      check("geometryShader", features.core.features.geometryShader, supported.core.features.geometryShader);
++      check("tessellationShader", features.core.features.tessellationShader, supported.core.features.tessellationShader);
++      check("sampleRateShading", features.core.features.sampleRateShading, supported.core.features.sampleRateShading);
++      check("dualSrcBlend", features.core.features.dualSrcBlend, supported.core.features.dualSrcBlend);
++      check("logicOp", features.core.features.logicOp, supported.core.features.logicOp);
++      check("multiDrawIndirect", features.core.features.multiDrawIndirect, supported.core.features.multiDrawIndirect);
++      check("drawIndirectFirstInstance", features.core.features.drawIndirectFirstInstance, supported.core.features.drawIndirectFirstInstance);
++      check("depthClamp", features.core.features.depthClamp, supported.core.features.depthClamp);
++      check("depthBiasClamp", features.core.features.depthBiasClamp, supported.core.features.depthBiasClamp);
++      check("fillModeNonSolid", features.core.features.fillModeNonSolid, supported.core.features.fillModeNonSolid);
++      check("depthBounds", features.core.features.depthBounds, supported.core.features.depthBounds);
++      check("multiViewport", features.core.features.multiViewport, supported.core.features.multiViewport);
++      check("samplerAnisotropy", features.core.features.samplerAnisotropy, supported.core.features.samplerAnisotropy);
++      check("textureCompressionBC", features.core.features.textureCompressionBC, supported.core.features.textureCompressionBC);
++      check("occlusionQueryPrecise", features.core.features.occlusionQueryPrecise, supported.core.features.occlusionQueryPrecise);
++      check("pipelineStatisticsQuery", features.core.features.pipelineStatisticsQuery, supported.core.features.pipelineStatisticsQuery);
++      check("vertexPipelineStoresAndAtomics", features.core.features.vertexPipelineStoresAndAtomics, supported.core.features.vertexPipelineStoresAndAtomics);
++      check("fragmentStoresAndAtomics", features.core.features.fragmentStoresAndAtomics, supported.core.features.fragmentStoresAndAtomics);
++      check("shaderImageGatherExtended", features.core.features.shaderImageGatherExtended, supported.core.features.shaderImageGatherExtended);
++      check("shaderStorageImageReadWithoutFormat", features.core.features.shaderStorageImageReadWithoutFormat, supported.core.features.shaderStorageImageReadWithoutFormat);
++      check("shaderStorageImageWriteWithoutFormat", features.core.features.shaderStorageImageWriteWithoutFormat, supported.core.features.shaderStorageImageWriteWithoutFormat);
++      check("shaderClipDistance", features.core.features.shaderClipDistance, supported.core.features.shaderClipDistance);
++      check("shaderCullDistance", features.core.features.shaderCullDistance, supported.core.features.shaderCullDistance);
++      check("shaderFloat64", features.core.features.shaderFloat64, supported.core.features.shaderFloat64);
++      check("shaderInt64", features.core.features.shaderInt64, supported.core.features.shaderInt64);
++      check("variableMultisampleRate", features.core.features.variableMultisampleRate, supported.core.features.variableMultisampleRate);
++      check("shaderDrawParameters", features.shaderDrawParameters.shaderDrawParameters, supported.shaderDrawParameters.shaderDrawParameters);
++      Logger::warn(str::format("D3D11Device: ", featureLevel, " missing Vulkan features: ", missing.empty() ? "unknown" : missing));
++#endif
+       return false;
++    }
+     
+     // TODO also check for required limits
+     return true;
+@@ -1925,13 +1968,15 @@ namespace dxvk {
+     const bool isArmMali = (adapter->deviceProperties().vendorID == 0x13B5u);
+ #endif
+ 
+-    enabled.core.features.geometryShader                          = VK_TRUE;
+ #ifdef __ANDROID__
++    enabled.core.features.geometryShader                          = supported.core.features.geometryShader;
+     enabled.core.features.robustBufferAccess                      = isArmMali ? VK_FALSE : supported.core.features.robustBufferAccess;
++    enabled.core.features.shaderStorageImageWriteWithoutFormat    = supported.core.features.shaderStorageImageWriteWithoutFormat;
+ #else
++    enabled.core.features.geometryShader                          = VK_TRUE;
+     enabled.core.features.robustBufferAccess                      = VK_TRUE;
+-#endif
+     enabled.core.features.shaderStorageImageWriteWithoutFormat    = VK_TRUE;
++#endif
+     enabled.core.features.depthBounds                             = supported.core.features.depthBounds;
+ 
+     enabled.shaderDrawParameters.shaderDrawParameters             = VK_TRUE;
+@@ -1958,10 +2003,18 @@ namespace dxvk {
+ 
+     if (featureLevel >= D3D_FEATURE_LEVEL_9_1) {
+       enabled.core.features.depthClamp                            = VK_TRUE;
++#ifdef __ANDROID__
++      enabled.core.features.depthBiasClamp                        = supported.core.features.depthBiasClamp;
++#else
+       enabled.core.features.depthBiasClamp                        = VK_TRUE;
++#endif
+       enabled.core.features.fillModeNonSolid                      = supported.core.features.fillModeNonSolid;
+       enabled.core.features.pipelineStatisticsQuery               = supported.core.features.pipelineStatisticsQuery;
++#ifdef __ANDROID__
++      enabled.core.features.sampleRateShading                     = supported.core.features.sampleRateShading;
++#else
+       enabled.core.features.sampleRateShading                     = VK_TRUE;
++#endif
+       enabled.core.features.samplerAnisotropy                     = supported.core.features.samplerAnisotropy;
+       // Mali: these are optional here, see the fallbacks in DxbcCompiler,
+       // D3D11RasterizerState and the BC texture emulation.
+@@ -1973,7 +2026,11 @@ namespace dxvk {
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_9_2) {
++#ifdef __ANDROID__
++      enabled.core.features.occlusionQueryPrecise                 = supported.core.features.occlusionQueryPrecise;
++#else
+       enabled.core.features.occlusionQueryPrecise                 = VK_TRUE;
++#endif
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_9_3) {
+@@ -1984,25 +2041,44 @@ namespace dxvk {
+     if (featureLevel >= D3D_FEATURE_LEVEL_10_0) {
+       enabled.core.features.fullDrawIndexUint32                   = VK_TRUE;
+       enabled.core.features.logicOp                               = supported.core.features.logicOp;
++#ifdef __ANDROID__
++      enabled.core.features.shaderImageGatherExtended             = supported.core.features.shaderImageGatherExtended;
++#else
+       enabled.core.features.shaderImageGatherExtended             = VK_TRUE;
++#endif
+       enabled.core.features.variableMultisampleRate               = supported.core.features.variableMultisampleRate;
+       enabled.extTransformFeedback.transformFeedback              = supported.extTransformFeedback.transformFeedback;
+       enabled.extTransformFeedback.geometryStreams                = supported.extTransformFeedback.geometryStreams;
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_10_1) {
++#ifdef __ANDROID__
++      enabled.core.features.dualSrcBlend                          = supported.core.features.dualSrcBlend;
++      enabled.core.features.imageCubeArray                        = supported.core.features.imageCubeArray;
++#else
+       enabled.core.features.dualSrcBlend                          = VK_TRUE;
+       enabled.core.features.imageCubeArray                        = VK_TRUE;
++#endif
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_11_0) {
++#ifdef __ANDROID__
++      enabled.core.features.drawIndirectFirstInstance             = supported.core.features.drawIndirectFirstInstance;
++      enabled.core.features.fragmentStoresAndAtomics              = supported.core.features.fragmentStoresAndAtomics;
++      enabled.core.features.multiDrawIndirect                     = supported.core.features.multiDrawIndirect;
++#else
+       enabled.core.features.drawIndirectFirstInstance             = VK_TRUE;
+       enabled.core.features.fragmentStoresAndAtomics              = VK_TRUE;
+       enabled.core.features.multiDrawIndirect                     = VK_TRUE;
++#endif
+       enabled.core.features.shaderFloat64                         = supported.core.features.shaderFloat64;
+       enabled.core.features.shaderInt64                           = supported.core.features.shaderInt64;
+       enabled.core.features.shaderStorageImageReadWithoutFormat   = supported.core.features.shaderStorageImageReadWithoutFormat;
++#ifdef __ANDROID__
++      enabled.core.features.tessellationShader                    = supported.core.features.tessellationShader;
++#else
+       enabled.core.features.tessellationShader                    = VK_TRUE;
++#endif
+     }
+     
+     if (featureLevel >= D3D_FEATURE_LEVEL_11_1) {
+diff --git a/src/d3d11/d3d11_rasterizer.cpp b/src/d3d11/d3d11_rasterizer.cpp
+index 4505ece..52a2034 100644
+--- a/src/d3d11/d3d11_rasterizer.cpp
++++ b/src/d3d11/d3d11_rasterizer.cpp
+@@ -44,7 +44,9 @@ namespace dxvk {
+ 
+     m_depthBias.depthBiasConstant = float(desc.DepthBias);
+     m_depthBias.depthBiasSlope    = desc.SlopeScaledDepthBias;
+-    m_depthBias.depthBiasClamp    = desc.DepthBiasClamp;
++    m_depthBias.depthBiasClamp    = device->GetDXVKDevice()->features().core.features.depthBiasClamp
++      ? desc.DepthBiasClamp
++      : 0.0f;
+     
+     if (desc.AntialiasedLineEnable)
+       Logger::err("D3D11RasterizerState: Antialiased lines not supported");
