@@ -49,9 +49,10 @@ All Mali-specific DXVK overrides (AFBC mutable-format drop, auto `DiscardView`, 
 
 ## Prerequisites
 
-- **Docker** (with Docker Compose v2) on Linux. No compilers, NDK, Ghidra, SDL3, or Python analysis packages are installed on the host.
+- **Docker** (Linux) or **Docker Desktop** (Windows, WSL 2 backend) with Docker Compose v2. No compilers, NDK, Ghidra, SDL3, or Python analysis packages are installed on the host.
+- Clone with submodules (`git clone --recursive ...`, or run `git submodule update --init --recursive` afterward) so `third_party/SwARc` is populated.
 - Your legal Steam copy of 64-bit Windows **`Spel2.exe`** (SHA-256 pinned in [metadata/supported_builds.json](metadata/supported_builds.json)).
-- Official **FMOD Engine Android SDK** (`.tar.gz` or extracted directory) from `fmod.com` matching `2.02.xx` (optional if passing `--no-fmod` for a silent build).
+- Official **FMOD Engine Android SDK** (`.tar.gz` or extracted directory) from `fmod.com` matching `2.02.xx` (optional if passing `--no-fmod` / `-NoFmod` for a silent build).
 - **`adb`** for installing to an Android device (API 29+, `arm64-v8a`).
 
 ## Quick Start — Android APK
@@ -71,6 +72,19 @@ Flags:
 - `--no-fmod` builds without FMOD libraries (silent fallback).
 - `--skip-build-images` skips checking/building missing Docker images.
 - `--allow-unknown-build` proceeds even if `Spel2.exe` SHA-256 differs from `metadata/supported_builds.json`.
+
+### Windows (PowerShell / CMD)
+
+Use `scripts\build-android.cmd` (works in both PowerShell and Command Prompt without changing execution policy) or `.\scripts\build-android.ps1`:
+
+```powershell
+.\scripts\build-android.cmd `
+  -GameDir "C:\Program Files (x86)\Steam\steamapps\common\Spelunky 2" `
+  -FmodSdk "C:\path\to\fmodstudioapi20236android.tar.gz" `
+  -Out "build\spel2-android.apk"
+```
+
+Flags mirror the bash script: `-BundleExe`, `-DebugBuild`, `-NoFmod`, `-SkipBuildImages`, `-AllowUnknownBuild`. For direct container commands on Windows, use `.\scripts\dk.ps1 <dev|ghidra|android> <cmd...>`. A `.gitattributes` file keeps LF line endings for all scripts, patches, and sources executed inside the Linux Docker containers.
 
 Install and supply `Spel2.exe`:
 
@@ -155,10 +169,10 @@ All filenames are **case-insensitive** transparent RGBA `.png` files (max **4 Mi
 
 ## Limitations
 
-- **No online functionality:** `steam_api64.dll` and `discord_game_sdk.dll` are clean-room offline stubs — there is no online co-op/Arena, no Daily Challenge submission, no Steam leaderboards/achievements, and no Steam Cloud save sync.
+- **No online functionality:** `steam_api64.dll` and `discord_game_sdk.dll` are clean-room offline stubs — there is no online co-op/Arena, no Daily Challenge submission, no Steam leaderboards/achievements, and no Steam Cloud save sync. *(Offline local multiplayer with up to 4 physical controllers is supported; note that virtual touch controls share slot 0 / Player 1.)*
 - **Pinned Windows Steam build:** Tested and pinned against the DRM-free 64-bit Windows Steam `Spel2.exe` listed in [metadata/supported_builds.json](metadata/supported_builds.json). `--allow-unknown-build` bypasses the SHA-256 check, though other versions may differ in addresses or indirect-call targets.
 - **No mod loader runtime yet:** Stock `Spel2.exe` data only (Modlunky/Playlunky DLL and asset mods are not yet supported; custom touch skins work independently).
-- **Build & device requirements:** Building requires a Linux host with Docker; Android requires `arm64-v8a`, Android 10+ (API 29+), and Vulkan 1.1+. First visit to new biomes/effects may briefly compile Vulkan pipelines until DXVK's on-device shader cache warms up.
+- **Build & device requirements:** Building requires a Linux or Windows host with Docker (Docker Desktop on Windows); Android requires `arm64-v8a`, Android 10+ (API 29+), and Vulkan 1.1+. First visit to new biomes/effects may briefly compile Vulkan pipelines until DXVK's on-device shader cache warms up.
 - **Local saves only:** Saves remain on-device. Use the built-in **Export Save** / **Import Save** controls to back up or transfer `savegame.sav`.
 
 ## Roadmap
