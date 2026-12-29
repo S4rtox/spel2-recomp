@@ -1,6 +1,6 @@
 # `spel2-recomp`
 
-A clean-room, **Bring-Your-Own-Legal-Copy** static recompiler and native runtime builder for the Windows Steam build of *Spelunky 2* (`Spel2.exe`), targeting **desktop Linux** and **Android ARM64**.
+A clean-room, native, 1:1 **Bring-Your-Own-Legal-Copy** static recompiler and native runtime builder for the Windows Steam build of *Spelunky 2* (`Spel2.exe`), targeting **desktop Linux** and **Android ARM64**.
 
 > [!NOTE]
 > **DISCLAIMER**
