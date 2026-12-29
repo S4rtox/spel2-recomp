@@ -89,7 +89,7 @@ diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
 index c25d837..9f6c1a3 100644
 --- a/src/d3d11/d3d11_texture.cpp
 +++ b/src/d3d11/d3d11_texture.cpp
-@@ -70,6 +70,17 @@ namespace dxvk {
+@@ -70,6 +70,18 @@ namespace dxvk {
      bool isMultiPlane = (formatProperties->aspectMask & VK_IMAGE_ASPECT_PLANE_0_BIT) != 0;
      bool isColorFormat = (formatProperties->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
  
@@ -100,7 +100,8 @@ index c25d837..9f6c1a3 100644
 +    if (!isTypeless && !isMultiPlane
 +     && !(m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
 +     && !(DxgiUsage & DXGI_USAGE_BACK_BUFFER)
-+     && imageInfo.sampleCount == VK_SAMPLE_COUNT_1_BIT)
++     && imageInfo.sampleCount == VK_SAMPLE_COUNT_1_BIT
++     && m_device->GetDXVKDevice()->adapter()->deviceProperties().vendorID == 0x13B5u)
 +      isMutable = false;
 +#endif
 +

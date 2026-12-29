@@ -318,16 +318,38 @@ inline bool VerboseShaders() {
   return enabled;
 }
 
+std::atomic<uint32_t> g_gpu_vendor_id{0};
+
 inline bool AutoDiscardEnabled() {
-  static const bool enabled = [] {
+  static const int override_val = [] {
     const char* e = std::getenv("SPEL2_AUTO_DISCARD");
-#ifdef __ANDROID__
-    return !(e && std::strcmp(e, "0") == 0);
-#else
-    return e && *e && std::strcmp(e, "0") != 0;
-#endif
+    if (!e || !*e) return -1;
+    return std::strcmp(e, "0") == 0 ? 0 : 1;
   }();
-  return enabled;
+  if (override_val >= 0) return override_val == 1;
+#ifdef __ANDROID__
+  // Default on for Arm Mali (0x13B5); off on Adreno to avoid UBWC/layout flicker.
+  return g_gpu_vendor_id.load(std::memory_order_relaxed) == 0x13B5u;
+#else
+  return false;
+#endif
+}
+
+void RecordGpuVendor(ID3D11Device* dev) {
+  if (!dev) return;
+  IDXGIDevice* dxgi_dev = nullptr;
+  if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice),
+                                    reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
+    IDXGIAdapter* adapter = nullptr;
+    if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+      DXGI_ADAPTER_DESC ad{};
+      if (SUCCEEDED(adapter->GetDesc(&ad))) {
+        g_gpu_vendor_id.store(ad.VendorId, std::memory_order_relaxed);
+      }
+      adapter->Release();
+    }
+    dxgi_dev->Release();
+  }
 }
 
 inline bool NoRuntimeD3dCompiler() {
@@ -3592,6 +3614,7 @@ HLE64(kD3d11Dll, D3D11CreateDevice, 10) {
       fl_va ? reinterpret_cast<const D3D_FEATURE_LEVEL*>(GPtr(fl_va)) : nullptr,
       fl_count, sdk_ver, pp_dev ? &dev : nullptr, p_fl ? &out_fl : nullptr,
       pp_ctx ? &ctx : nullptr);
+  if (SUCCEEDED(hr) && dev) RecordGpuVendor(dev);
   if (pp_dev) Wr64(pp_dev, (SUCCEEDED(hr) && dev) ? WrapCom(dev, ComKind::D3dDevice) : 0);
   if (p_fl && SUCCEEDED(hr)) Wr32(p_fl, uint32_t(out_fl));
   if (pp_ctx) Wr64(pp_ctx, (SUCCEEDED(hr) && ctx) ? WrapCom(ctx, ComKind::D3dContext) : 0);
@@ -3626,6 +3649,7 @@ HLE64(kD3d11Dll, D3D11CreateDeviceAndSwapChain, 12) {
       fl_va ? reinterpret_cast<const D3D_FEATURE_LEVEL*>(GPtr(fl_va)) : nullptr,
       fl_count, sdk_ver, sc_desc_va ? &sc_desc : nullptr, pp_sc ? &sc : nullptr,
       pp_dev ? &dev : nullptr, p_fl ? &out_fl : nullptr, pp_ctx ? &ctx : nullptr);
+  if (SUCCEEDED(hr) && dev) RecordGpuVendor(dev);
   if (pp_sc) Wr64(pp_sc, (SUCCEEDED(hr) && sc) ? WrapCom(sc, ComKind::DxgiSwapChain) : 0);
   if (pp_dev) Wr64(pp_dev, (SUCCEEDED(hr) && dev) ? WrapCom(dev, ComKind::D3dDevice) : 0);
   if (p_fl && SUCCEEDED(hr)) Wr32(p_fl, uint32_t(out_fl));
