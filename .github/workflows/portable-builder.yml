@@ -37,9 +37,8 @@ jobs:
           curl -fsSL https://dl.winehq.org/vkd3d/source/vkd3d-1.14.tar.xz | tar -xJ -C /tmp/vkd3d-build
           cd /tmp/vkd3d-build/vkd3d-1.14
           ./configure --prefix=/tmp/vkd3d-install --disable-tests --disable-demos --without-spirv-tools --disable-doxygen-doc --disable-static --enable-shared CPPFLAGS="-I/tmp/vkd3d-deps/include"
-          make -j"$(nproc)" libvkd3d-shader.la
-          make install-pkgincludeHEADERS install-pkgconfigDATA
-          cp -a .libs/libvkd3d-shader.so* /tmp/vkd3d-install/lib/
+          make -j"$(nproc)"
+          make install
           PKG_CONFIG_PATH=/tmp/vkd3d-install/lib/pkgconfig pkg-config --modversion libvkd3d-shader
 
       - name: Build portable Linux host tools (recomp_lift & spel2_precompile_dxbc)
