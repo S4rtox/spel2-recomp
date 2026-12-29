@@ -70,6 +70,7 @@ void PrintUsage(const char* argv0) {
                "  --desktop <WxH>      Override reported desktop resolution (sets SPEL2_DESKTOP)\n"
                "  --vsync <auto|on|off> Override DXGI Present SyncInterval (sets SPEL2_VSYNC)\n"
                "  --deadzone <0..50>   Radial controller stick deadzone %% (sets SPEL2_DEADZONE)\n"
+               "  --debug              Enable debug logging/profile output on Android\n"
                "  --args <str>         Guest command-line arguments\n",
                argv0);
 }
@@ -83,7 +84,6 @@ int main(int argc, char** argv)
 #endif
 {
 #ifdef __ANDROID__
-  StartAndroidLogRedirect();
   SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
 
@@ -95,6 +95,7 @@ int main(int argc, char** argv)
   std::string vsync_mode;
   std::string deadzone_pct;
   std::string game_args;
+  bool debug_mode = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -115,6 +116,8 @@ int main(int argc, char** argv)
       vsync_mode = argv[++i];
     } else if (arg == "--deadzone" && i + 1 < argc) {
       deadzone_pct = argv[++i];
+    } else if (arg == "--debug") {
+      debug_mode = true;
     } else if (arg == "--args" && i + 1 < argc) {
       game_args = argv[++i];
     } else {
@@ -123,6 +126,23 @@ int main(int argc, char** argv)
       return 2;
     }
   }
+
+#ifdef __ANDROID__
+  // Disable SwARc's background hang-dump SIGUSR2 watchdog on Android so pausing
+  // in Recents never interrupts or dumps blocked threads.
+  setenv("SPEL2_WATCHDOG_SECS", "0", 0);
+  if (debug_mode) {
+    StartAndroidLogRedirect();
+    setenv("SPEL2_DEBUG", "1", 1);
+    setenv("SPEL2_PROFILE", "1", 0);
+    setenv("DXVK_LOG_LEVEL", "info", 0);
+  } else {
+    setenv("SPEL2_DEBUG", "0", 0);
+    setenv("SPEL2_PROFILE", "0", 0);
+    setenv("DXVK_LOG_LEVEL", "none", 0);
+    SDL_SetLogPriorities(SDL_LOG_PRIORITY_CRITICAL);
+  }
+#endif
 
   if (!data_dir.empty()) {
     setenv("XDG_DATA_HOME", data_dir.c_str(), 1);

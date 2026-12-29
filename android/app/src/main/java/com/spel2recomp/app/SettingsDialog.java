@@ -195,6 +195,18 @@ public final class SettingsDialog {
                     if (cb != null) cb.onSettingsChanged();
                 });
 
+        Switch debugSwitch = new Switch(activity);
+        debugSwitch.setText("Debug Logging (adb logcat, next launch)");
+        debugSwitch.setTextColor(Color.parseColor("#E4E9F2"));
+        debugSwitch.setChecked(prefs.getDebugLogging());
+        debugSwitch.setPadding(0, Math.round(8 * d), 0, Math.round(4 * d));
+        debugSwitch.setOnCheckedChangeListener((btn, checked) -> {
+            prefs.setBoolean(AppPrefs.KEY_DEBUG_LOGGING, checked);
+            prefs.save();
+            if (cb != null) cb.onSettingsChanged();
+        });
+        root.addView(debugSwitch);
+
         // --- Save Data ---
         addSectionHeader(activity, root, "Save Data", d);
         File saveFile = AppPrefs.resolveSaveFile(activity);

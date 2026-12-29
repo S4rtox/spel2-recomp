@@ -43,8 +43,8 @@ public final class TouchIconRenderer {
         SKIN_ALIASES.put("whip",     new String[]{"whip.png", "x.png"});
         SKIN_ALIASES.put("bomb",     new String[]{"bomb.png", "b.png"});
         SKIN_ALIASES.put("rope",     new String[]{"rope.png", "y.png"});
-        SKIN_ALIASES.put("door",     new String[]{"door.png", "lb.png"});
-        SKIN_ALIASES.put("run",      new String[]{"run.png", "rb.png"});
+        SKIN_ALIASES.put("door",     new String[]{"door.png", "rb.png"});
+        SKIN_ALIASES.put("run",      new String[]{"run.png", "lb.png"});
         SKIN_ALIASES.put("journal",  new String[]{"journal.png", "back.png"});
         SKIN_ALIASES.put("pause",    new String[]{"pause.png", "start.png"});
         SKIN_ALIASES.put("lt",       new String[]{"lt.png"});

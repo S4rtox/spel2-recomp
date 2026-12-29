@@ -25,7 +25,9 @@ public final class AppPrefs {
     public static final String KEY_TOUCH_HAPTICS = "touch_haptics";     // true | false
     public static final String KEY_TOUCH_THEME = "touch_theme";         // sprites | vector | custom
     public static final String KEY_TOUCH_STICK_MODE = "touch_stick_mode"; // floating | fixed
-    public static final String KEY_TOUCH_LAYOUT_V2 = "touch_layout_v2"; // serialized TouchLayout
+    public static final String KEY_TOUCH_LAYOUT_V2 = "touch_layout_v2"; // legacy
+    public static final String KEY_TOUCH_LAYOUT_V3 = "touch_layout_v3"; // serialized TouchLayout (LB=Run, RB=Door)
+    public static final String KEY_DEBUG_LOGGING = "debug_logging";     // true | false (default from BuildConfig)
     public static final String KEY_DEADZONE_PCT = "deadzone_pct";       // 0..50
     public static final String KEY_VSYNC_MODE = "vsync_mode";           // auto | on | off
     public static final String KEY_SAFE_AREA_MODE = "safe_area_mode";   // full | safe
@@ -161,11 +163,15 @@ public final class AppPrefs {
     }
 
     public String getTouchLayoutRaw() {
-        return getString(KEY_TOUCH_LAYOUT_V2, "");
+        return getString(KEY_TOUCH_LAYOUT_V3, "");
     }
 
     public void setTouchLayoutRaw(String raw) {
-        setString(KEY_TOUCH_LAYOUT_V2, raw != null ? raw : "");
+        setString(KEY_TOUCH_LAYOUT_V3, raw != null ? raw : "");
+    }
+
+    public boolean getDebugLogging() {
+        return getBoolean(KEY_DEBUG_LOGGING, BuildConfig.SPEL2_DEBUG_DEFAULT);
     }
 
     public int getDeadzonePercent() {
@@ -189,6 +195,7 @@ public final class AppPrefs {
     }
 
     public synchronized void resetTouchLayout() {
+        props.remove(KEY_TOUCH_LAYOUT_V3);
         props.remove(KEY_TOUCH_LAYOUT_V2);
         props.remove(KEY_POS_DPAD_X);
         props.remove(KEY_POS_DPAD_Y);

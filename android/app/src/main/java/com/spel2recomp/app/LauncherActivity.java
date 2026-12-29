@@ -39,6 +39,10 @@ public class LauncherActivity extends Activity {
         prefs = new AppPrefs(this);
 
         boolean stayOpen = getIntent().getBooleanExtra(EXTRA_OPEN_LAUNCHER, false);
+        if (!isTaskRoot() && !stayOpen) {
+            finish();
+            return;
+        }
         File exe = findInstalledExe();
         if (exe != null && !stayOpen) {
             launchGame(exe);
@@ -290,6 +294,7 @@ public class LauncherActivity extends Activity {
         Intent intent = new Intent(this, GameActivity.class);
         intent.putExtra(GameActivity.EXTRA_EXE_PATH, exe.getAbsolutePath());
         intent.putExtra(GameActivity.EXTRA_GAME_DIR, exe.getParent());
+        intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         startActivity(intent);
         finish();
     }

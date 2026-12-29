@@ -16,6 +16,7 @@ Required:
 Options:
   --out <apk>              Output APK path (default: build/spel2-android.apk)
   --bundle-exe             Embed Spel2.exe inside APK assets (large APK; skips manual import)
+  --debug                  Enable default debug logging/profile output on Android (off by default)
   --no-fmod                Build without FMOD audio libraries (silent fallback)
   --skip-build-images      Do not auto-build missing Docker images
   --allow-unknown-build    Proceed even if Spel2.exe SHA-256 is not in metadata/supported_builds.json
@@ -31,6 +32,7 @@ GAME_DIR=""
 FMOD_SDK=""
 OUT_APK="build/spel2-android.apk"
 BUNDLE_EXE=0
+DEBUG_BUILD=0
 NO_FMOD=0
 SKIP_BUILD_IMAGES=0
 ALLOW_UNKNOWN=0
@@ -48,6 +50,8 @@ while [[ $# -gt 0 ]]; do
       OUT_APK="$2"; shift 2 ;;
     --bundle-exe)
       BUNDLE_EXE=1; shift ;;
+    --debug)
+      DEBUG_BUILD=1; shift ;;
     --no-fmod)
       NO_FMOD=1; shift ;;
     --skip-build-images)
@@ -178,6 +182,9 @@ echo "=== [4/5] Cross-compile arm64-v8a & assemble APK (android container) ==="
 APK_ARGS=()
 if [[ "$BUNDLE_EXE" -eq 1 ]]; then
   APK_ARGS+=(--bundle-exe)
+fi
+if [[ "$DEBUG_BUILD" -eq 1 ]]; then
+  APK_ARGS+=(--debug)
 fi
 
 EXPECTED_DXVK_STAMP="$(cat "$REPO_ROOT"/patches/dxvk/*.patch | sha256sum | awk '{print $1}')"

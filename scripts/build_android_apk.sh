@@ -9,11 +9,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 BUNDLE_EXE=0
+DEBUG_BUILD=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bundle-exe) BUNDLE_EXE=1; shift ;;
+    --debug) DEBUG_BUILD=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [--bundle-exe]"
+      echo "Usage: $0 [--bundle-exe] [--debug]"
       exit 0
       ;;
     *)
@@ -95,8 +97,12 @@ if [[ ! -f "$DEBUG_KEYSTORE" ]]; then
     -dname "CN=Android Debug,O=Android,C=US"
 fi
 
-echo "=== [3/4] Assemble debug APK with Gradle ==="
-gradle --no-daemon -p "$REPO_ROOT/android" assembleDebug
+echo "=== [3/4] Assemble debug APK with Gradle (spel2Debug=$([[ "$DEBUG_BUILD" -eq 1 ]] && echo true || echo false)) ==="
+SPEL2_DEBUG_PROP="false"
+if [[ "$DEBUG_BUILD" -eq 1 ]]; then
+  SPEL2_DEBUG_PROP="true"
+fi
+gradle --no-daemon -p "$REPO_ROOT/android" -Pspel2Debug="$SPEL2_DEBUG_PROP" assembleDebug
 
 OUT_APK="$REPO_ROOT/build/android/spel2-android-debug.apk"
 cp -f "$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk" "$OUT_APK"

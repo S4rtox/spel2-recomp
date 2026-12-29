@@ -16,8 +16,8 @@ public final class TouchLayout {
         X("X", "Whip (X)", "whip", 0x4000, false, false, 1.12f),
         B("B", "Bomb (B)", "bomb", 0x2000, false, false, 0.96f),
         Y("Y", "Rope (Y)", "rope", 0x8000, false, false, 0.96f),
-        LB("LB", "Door (LB)", "door", 0x0100, false, false, 0.88f),
-        RB("RB", "Run (RB)", "run", 0x0200, false, false, 0.94f),
+        LB("LB", "Run (LB)", "run", 0x0100, false, false, 0.94f),
+        RB("RB", "Door (RB)", "door", 0x0200, false, false, 0.88f),
         BACK("BACK", "Journal", "journal", 0x0020, false, false, 0.72f),
         START("START", "Pause", "pause", 0x0010, false, false, 0.72f),
         LT("LT", "Left Trigger (LT)", "lt", 0, true, false, 0.85f),
@@ -108,8 +108,8 @@ public final class TouchLayout {
         list.add(new TouchControl(id++, ControlType.X,     0.72f, 0.64f, 1.12f, false));
         list.add(new TouchControl(id++, ControlType.B,     0.92f, 0.64f, 0.96f, false));
         list.add(new TouchControl(id++, ControlType.Y,     0.82f, 0.47f, 0.96f, false));
-        list.add(new TouchControl(id++, ControlType.LB,    0.93f, 0.40f, 0.88f, false));
-        list.add(new TouchControl(id++, ControlType.RB,    0.09f, 0.42f, 0.94f, false));
+        list.add(new TouchControl(id++, ControlType.LB,    0.09f, 0.42f, 0.94f, false));
+        list.add(new TouchControl(id++, ControlType.RB,    0.93f, 0.40f, 0.88f, false));
         list.add(new TouchControl(id++, ControlType.BACK,  0.44f, 0.09f, 0.72f, false));
         list.add(new TouchControl(id++, ControlType.START, 0.53f, 0.09f, 0.72f, false));
         return list;

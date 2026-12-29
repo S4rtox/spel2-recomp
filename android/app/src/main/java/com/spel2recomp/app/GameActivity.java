@@ -34,6 +34,7 @@ import com.spel2recomp.app.TouchLayout.ControlType;
 import com.spel2recomp.app.TouchLayout.TouchControl;
 
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -91,6 +92,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     private InputManager inputManager;
     private volatile boolean nativeGamepadConnected = false;
     private boolean activityResumed = false;
+    private boolean debugLogging = false;
     private boolean loggedGamepadState = false;
     private boolean lastAndroidGamepadState = false;
     private boolean lastNativeGamepadState = false;
@@ -115,24 +117,39 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             }
         }
     };
-    private final SurfaceHolder.Callback surfaceLifecycleCallback = new SurfaceHolder.Callback() {
+
+    private static final class GameSdlSurface extends SDLSurface {
+        GameSdlSurface(Context context) {
+            super(context);
+        }
+
         @Override
         public void surfaceCreated(SurfaceHolder holder) {
+            super.surfaceCreated(holder);
             NativeBridge.setSurfaceActive(true);
         }
 
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
             if (width > 0 && height > 0) {
+                // Bump DXVK surface epoch BEFORE super.surfaceChanged resumes SDLThread.
                 NativeBridge.setSurfaceActive(true);
             }
+            super.surfaceChanged(holder, format, width, height);
         }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
+            // Stop DXVK Present BEFORE SDL releases ANativeWindow.
             NativeBridge.setSurfaceActive(false);
+            super.surfaceDestroyed(holder);
         }
-    };
+    }
+
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        return new GameSdlSurface(context);
+    }
 
     @Override
     protected String[] getLibraries() {
@@ -145,7 +162,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 && new File(nativeDir, "libfmodstudio.so").isFile()) {
             libs.add("fmod");
             libs.add("fmodstudio");
-        } else {
+        } else if (debugLogging) {
             Log.w(TAG, "libfmod/libfmodstudio not bundled; fmod_bridge will run silent fallback");
         }
 
@@ -166,6 +183,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         prefs = new AppPrefs(this);
+        debugLogging = prefs.getDebugLogging();
         dxbcCachePath = ensureDxbcCacheExtracted();
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -175,9 +193,6 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         initFmod();
         syncNativeSettings();
         NativeBridge.registerActivity(this);
-        if (mSurface != null && mSurface.getHolder() != null) {
-            mSurface.getHolder().addCallback(surfaceLifecycleCallback);
-        }
         attachOverlayAndMenuButton();
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         updateTouchOverlayVisibility();
@@ -606,9 +621,11 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             loggedGamepadState = true;
             lastAndroidGamepadState = androidPad;
             lastNativeGamepadState = sdlPad;
-            Log.i(TAG, "[input] gamepad auto-detect: android=" + androidPad
-                    + (name.length() > 0 ? " (" + name + ")" : "")
-                    + " sdl=" + sdlPad);
+            if (debugLogging) {
+                Log.i(TAG, "[input] gamepad auto-detect: android=" + androidPad
+                        + (name.length() > 0 ? " (" + name + ")" : "")
+                        + " sdl=" + sdlPad);
+            }
         }
         return androidPad || sdlPad;
     }
@@ -873,11 +890,15 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 WindowManager.LayoutParams lp = getWindow().getAttributes();
                 lp.preferredDisplayModeId = best.getModeId();
                 getWindow().setAttributes(lp);
-                Log.i(TAG, "Requested display mode " + best.getPhysicalWidth() + "x"
-                        + best.getPhysicalHeight() + "@" + best.getRefreshRate() + "Hz");
+                if (debugLogging) {
+                    Log.i(TAG, "Requested display mode " + best.getPhysicalWidth() + "x"
+                            + best.getPhysicalHeight() + "@" + best.getRefreshRate() + "Hz");
+                }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to request max refresh rate: " + t.getMessage());
+            if (debugLogging) {
+                Log.w(TAG, "Failed to request max refresh rate: " + t.getMessage());
+            }
         }
     }
 
@@ -906,9 +927,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             Method initMethod = fmodCls.getMethod("init", Context.class);
             initMethod.invoke(null, this);
             fmodInitialized = true;
-            Log.i(TAG, "org.fmod.FMOD.init() succeeded");
+            if (debugLogging) Log.i(TAG, "org.fmod.FMOD.init() succeeded");
         } catch (Throwable t) {
-            Log.w(TAG, "org.fmod.FMOD.init() unavailable: " + t.getMessage());
+            if (debugLogging) Log.w(TAG, "org.fmod.FMOD.init() unavailable: " + t.getMessage());
         }
     }
 
@@ -919,7 +940,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             Method closeMethod = fmodCls.getMethod("close");
             closeMethod.invoke(null);
         } catch (Throwable t) {
-            Log.w(TAG, "org.fmod.FMOD.close() failed: " + t.getMessage());
+            if (debugLogging) Log.w(TAG, "org.fmod.FMOD.close() failed: " + t.getMessage());
         }
         fmodInitialized = false;
     }
@@ -948,7 +969,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                     out.write(buf, 0, n);
                 }
             }
-            Log.i(TAG, "Extracted dxbc_cache.bin (" + outFile.length() + " bytes) to " + outFile.getAbsolutePath());
+            if (debugLogging) {
+                Log.i(TAG, "Extracted dxbc_cache.bin (" + outFile.length() + " bytes) to " + outFile.getAbsolutePath());
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to extract assets/dxbc_cache.bin", e);
         }
@@ -1040,18 +1063,30 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Failed to query real display metrics, defaulting to 1280x720", t);
+            if (debugLogging) {
+                Log.w(TAG, "Failed to query real display metrics, defaulting to 1280x720", t);
+            }
         }
 
-        return new String[] {
-                "--game-dir", gameDir,
-                "--exe", exePath,
-                "--data-dir", dataDir.getAbsolutePath(),
-                "--dxbc-cache", dxbcCachePath,
-                "--desktop", targetW + "x" + targetH,
-                "--vsync", prefs.getVsyncMode(),
-                "--deadzone", String.valueOf(prefs.getDeadzonePercent())
-        };
+        List<String> args = new ArrayList<>();
+        args.add("--game-dir");
+        args.add(gameDir);
+        args.add("--exe");
+        args.add(exePath);
+        args.add("--data-dir");
+        args.add(dataDir.getAbsolutePath());
+        args.add("--dxbc-cache");
+        args.add(dxbcCachePath);
+        args.add("--desktop");
+        args.add(targetW + "x" + targetH);
+        args.add("--vsync");
+        args.add(prefs.getVsyncMode());
+        args.add("--deadzone");
+        args.add(String.valueOf(prefs.getDeadzonePercent()));
+        if (prefs.getDebugLogging()) {
+            args.add("--debug");
+        }
+        return args.toArray(new String[0]);
     }
 
     @Override
@@ -1060,9 +1095,6 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (mLayout != null) {
             mLayout.removeCallbacks(recheckGamepadRunnable);
             mLayout.removeCallbacks(perfOverlayRunnable);
-        }
-        if (mSurface != null && mSurface.getHolder() != null) {
-            mSurface.getHolder().removeCallback(surfaceLifecycleCallback);
         }
         NativeBridge.setAudioSuspended(true);
         NativeBridge.unregisterActivity();

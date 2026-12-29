@@ -302,13 +302,15 @@ inline uint64_t NativeKey(IUnknown* p, ComKind k) {
 inline bool ProfileEnabled() {
   static const bool enabled = [] {
     const char* e = std::getenv("SPEL2_PROFILE");
-#ifdef __ANDROID__
-    return !(e && std::strcmp(e, "0") == 0);
-#else
     return e && *e && std::strcmp(e, "0") != 0;
-#endif
   }();
   return enabled;
+}
+
+std::atomic<bool> g_perf_overlay_active{false};
+
+inline bool PerfTimingEnabled() {
+  return ProfileEnabled() || g_perf_overlay_active.load(std::memory_order_relaxed);
 }
 
 inline bool VerboseShaders() {
@@ -447,7 +449,6 @@ std::atomic<uint32_t> g_rt_max_w{0};
 std::atomic<uint32_t> g_rt_max_h{0};
 std::atomic<uint32_t> g_sc_w{0};
 std::atomic<uint32_t> g_sc_h{0};
-std::atomic<bool> g_perf_overlay_active{false};
 
 struct PerfOverlaySnapshot {
   bool valid = false;
@@ -557,7 +558,7 @@ struct ProfileScope {
   std::atomic<uint64_t>* acc = nullptr;
   uint64_t t0 = 0;
   explicit ProfileScope(std::atomic<uint64_t>& target) {
-    if (ProfileEnabled()) {
+    if (PerfTimingEnabled()) {
       acc = &target;
       t0 = NowNs();
     }
@@ -571,7 +572,7 @@ struct MapProfileScope {
   bool active = false;
   uint64_t t0 = 0;
   MapProfileScope() {
-    if (ProfileEnabled()) {
+    if (PerfTimingEnabled()) {
       active = true;
       t0 = NowNs();
     }
@@ -1356,7 +1357,7 @@ void MaybeDiscardRtvBeforeDraw(ID3D11DeviceContext* ctx, bool indexed,
                                     reinterpret_cast<void**>(&ctx1))) && ctx1) {
     ctx1->DiscardView(ds.cur_rtv0);
     ctx1->Release();
-    if (ProfileEnabled()) g_prof_discards.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_discards.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -2005,6 +2006,11 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
     std::fflush(stderr);
     std::_Exit(0);
   }
+#ifdef __ANDROID__
+  if (uint32_t(hr) == 0x087A0001u /* DXGI_STATUS_OCCLUDED */) {
+    return kSOk;
+  }
+#endif
   return uint32_t(hr);
 }
 
@@ -2983,7 +2989,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed, kCdecl) {
     const uint32_t count = uint32_t(Arg(c, 1));
     const uint32_t start = uint32_t(Arg(c, 2));
     const int32_t base = int32_t(Arg(c, 3));
-    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexed");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -3003,7 +3009,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw, kCdecl) {
   if (ctx) {
     const uint32_t count = uint32_t(Arg(c, 1));
     const uint32_t start = uint32_t(Arg(c, 2));
-    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::Draw");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -3042,7 +3048,7 @@ HLE64(kD3d11Dll, __d3d_ctx_map, kCdecl) {
   }
 
   size_t sz = ShadowSizeFor(*e, res, sub, m);
-  if (ProfileEnabled()) {
+  if (PerfTimingEnabled()) {
     g_prof_map_calls.fetch_add(1, std::memory_order_relaxed);
     g_prof_map_bytes.fetch_add(uint64_t(sz), std::memory_order_relaxed);
   }
@@ -3187,7 +3193,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_indexed_inst, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     g_draw_state.rtv0_untouched = false;
-    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawIndexedInstanced");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -3206,7 +3212,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_inst, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     g_draw_state.rtv0_untouched = false;
-    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawInstanced");
     if (RecordingFrame()) {
       std::ostringstream os;
@@ -3274,7 +3280,7 @@ HLE64(kD3d11Dll, __d3d_ctx_end, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_get_data, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return kEInvalidArg;
-  if (ProfileEnabled()) g_prof_queries.fetch_add(1, std::memory_order_relaxed);
+  if (PerfTimingEnabled()) g_prof_queries.fetch_add(1, std::memory_order_relaxed);
   return uint32_t(ctx->GetData(Unwrap<ID3D11Asynchronous>(Arg(c, 1)),
                                Arg(c, 2) ? GPtr(Arg(c, 2)) : nullptr,
                                uint32_t(Arg(c, 3)), uint32_t(Arg(c, 4))));
@@ -3283,7 +3289,7 @@ HLE64(kD3d11Dll, __d3d_ctx_om_set_rt, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (!ctx) return 0;
-  if (ProfileEnabled()) g_prof_rt_switches.fetch_add(1, std::memory_order_relaxed);
+  if (PerfTimingEnabled()) g_prof_rt_switches.fetch_add(1, std::memory_order_relaxed);
   uint32_t num = uint32_t(Arg(c, 1));
   gaddr rtvs_va = Arg(c, 2);
   RecordMethod("ID3D11DeviceContext::OMSetRenderTargets");
@@ -3363,7 +3369,7 @@ HLE64(kD3d11Dll, __d3d_ctx_draw_auto, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
     g_draw_state.rtv0_untouched = false;
-    if (ProfileEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_draw_calls.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::DrawAuto");
     ctx->DrawAuto();
   }
@@ -3493,7 +3499,7 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_rtv, kCdecl) {
   ProfileScope prof(g_prof_bridge_ns);
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx && Arg(c, 2)) {
-    if (ProfileEnabled()) g_prof_clears.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_clears.fetch_add(1, std::memory_order_relaxed);
     RecordMethod("ID3D11DeviceContext::ClearRenderTargetView");
     auto* rgba = reinterpret_cast<const FLOAT*>(GPtr(Arg(c, 2)));
     if (RecordingFrame()) {
@@ -3559,7 +3565,7 @@ HLE64(kD3d11Dll, __d3d_ctx_clear_state, kCdecl) {
 HLE64(kD3d11Dll, __d3d_ctx_flush, kCdecl) {
   auto* ctx = Unwrap<ID3D11DeviceContext>(Arg(c, 0));
   if (ctx) {
-    if (ProfileEnabled()) g_prof_flushes.fetch_add(1, std::memory_order_relaxed);
+    if (PerfTimingEnabled()) g_prof_flushes.fetch_add(1, std::memory_order_relaxed);
     ctx->Flush();
   }
   return 0;
