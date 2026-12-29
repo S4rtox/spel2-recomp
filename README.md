@@ -43,6 +43,8 @@ Measured with the optimizations documented(AI MADE) in [docs/OPTIMIZATIONS.md](d
 | POCO X8 Pro | Dimensity 8500-Ultra / Mali-G720 MC8 (`49.1.0`, Vulkan `1.3.278`) | Native `2756×1268` Low / High (Volcana) | **120.6 FPS** / **73–82 FPS** (`disc=27`, `submits=2.0`) |
 | POCO F3 | Snapdragon 870 / Adreno 650 (stock `512.502.0`, Vulkan `1.1.128`) | `720p` Low / Native Low / Native High | **121 FPS** / **~90 FPS** / **~60 FPS** |
 
+**All test run with VSync ON - So Max fps was locked at 120(without vsync reached 220fps on dweling). Was stable in all tests (No fps drops)**. First run might have small stutters to shader precomp, doesnt happen afterward.
+
 All Mali-specific DXVK overrides and optimization (AFBC mutable-format drop, auto `DiscardView`, barrier/float flags, `useRawSsbo`) are strictly vendor-gated to Arm Mali (`vendorID == 0x13B5`) so non-Mali GPUs (such as Qualcomm Adreno) run conformant Vulkan paths without crashes or flickering.
 
 ## Recommended Settings(based on my own runs)
