@@ -184,6 +184,17 @@ public final class SettingsDialog {
                     if (cb != null) cb.onSettingsChanged();
                 });
 
+        addLabel(activity, root, "Performance Overlay", d);
+        addRadioGroup(activity, root,
+                new String[]{"Off", "Basic FPS", "Verbose Stats"},
+                new String[]{"off", "fps", "verbose"},
+                prefs.getPerfOverlayMode(),
+                val -> {
+                    prefs.setString(AppPrefs.KEY_PERF_OVERLAY, val);
+                    prefs.save();
+                    if (cb != null) cb.onSettingsChanged();
+                });
+
         // --- Save Data ---
         addSectionHeader(activity, root, "Save Data", d);
         File saveFile = AppPrefs.resolveSaveFile(activity);

@@ -1,0 +1,208 @@
+--- a/src/vulkan/vulkan_presenter.h
++++ b/src/vulkan/vulkan_presenter.h
+@@ -183,6 +183,8 @@
+       return m_swapchain;
+     }
+ 
++    void invalidateSurface();
++
+   private:
+ 
+     Rc<InstanceFn>    m_vki;
+--- a/src/vulkan/vulkan_presenter.cpp
++++ b/src/vulkan/vulkan_presenter.cpp
+@@ -105,6 +105,12 @@
+     if (m_swapchain)
+       destroySwapchain();
+ 
++    if (!m_surface) {
++      VkResult surfStatus = createSurface();
++      if (surfStatus != VK_SUCCESS)
++        return surfStatus;
++    }
++
+     // Query surface capabilities. Some properties might
+     // have changed, including the size limits and supported
+     // present modes, so we'll just query everything again.
+@@ -116,10 +122,11 @@
+     
+     if ((status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+         m_device.adapter, m_surface, &caps)) != VK_SUCCESS) {
+-      if (status == VK_ERROR_SURFACE_LOST_KHR) {
++      if (status == VK_ERROR_SURFACE_LOST_KHR
++       || status == VK_ERROR_OUT_OF_DATE_KHR
++       || status == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+         // Recreate the surface and try again.
+-        if (m_surface)
+-          destroySurface();
++        destroySurface();
+         if ((status = createSurface()) != VK_SUCCESS)
+           return status;
+         status = m_vki->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+@@ -185,8 +192,20 @@
+       "\n  Exclusive FS: ", desc.fullScreenExclusive));
+     
+     if ((status = m_vkd->vkCreateSwapchainKHR(m_vkd->device(),
+-        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS)
+-      return status;
++        &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS) {
++      if (status == VK_ERROR_SURFACE_LOST_KHR
++       || status == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
++        destroySurface();
++        if ((status = createSurface()) != VK_SUCCESS)
++          return status;
++        swapInfo.surface = m_surface;
++        if ((status = m_vkd->vkCreateSwapchainKHR(m_vkd->device(),
++            &swapInfo, nullptr, &m_swapchain)) != VK_SUCCESS)
++          return status;
++      } else {
++        return status;
++      }
++    }
+     
+     // Acquire images and create views
+     std::vector<VkImage> images;
+@@ -461,6 +480,7 @@
+     
+     if (!supportStatus) {
+       m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
++      m_surface = VK_NULL_HANDLE;
+       return VK_ERROR_OUT_OF_HOST_MEMORY; // just abuse this
+     }
+ 
+@@ -486,8 +506,18 @@
+   }
+ 
+ 
++  void Presenter::invalidateSurface() {
++    if (m_swapchain)
++      destroySwapchain();
++    destroySurface();
++  }
++
++
+   void Presenter::destroySurface() {
+-    m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
++    if (m_surface) {
++      m_vki->vkDestroySurfaceKHR(m_vki->instance(), m_surface, nullptr);
++      m_surface = VK_NULL_HANDLE;
++    }
+   }
+ 
+ }
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -111,6 +111,9 @@
+ 
+     bool                    m_dirty = true;
+     bool                    m_vsync = true;
++#ifdef __ANDROID__
++    uint64_t                m_surfaceEpoch = 0;
++#endif
+ 
+     double                  m_displayRefreshRate = 0.0;
+ 
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1,7 +1,20 @@
++#include <atomic>
++
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+ #include "d3d11_swapchain.h"
+ 
++#ifdef __ANDROID__
++namespace {
++  std::atomic<uint64_t> g_dxvk_surface_epoch{0};
++}
++
++extern "C" __attribute__((visibility("default")))
++void dxvk_android_notify_surface_recreated() {
++  g_dxvk_surface_epoch.fetch_add(1, std::memory_order_acq_rel);
++}
++#endif
++
+ namespace dxvk {
+ 
+   static uint16_t MapGammaControlPoint(float x) {
+@@ -272,8 +285,25 @@
+     for (uint32_t i = 0; i < SyncInterval || i < 1; i++) {
+       SynchronizePresent();
+ 
++#ifdef __ANDROID__
++      const uint64_t curEpoch = g_dxvk_surface_epoch.load(std::memory_order_acquire);
++      if (curEpoch != m_surfaceEpoch) {
++        m_device->waitForSubmission(&m_presentStatus);
++        m_device->waitForIdle();
++        m_presenter->invalidateSurface();
++        RecreateSwapChain(m_vsync);
++        if (m_presenter->hasSwapChain())
++          m_surfaceEpoch = curEpoch;
++      }
++      if (!m_presenter->hasSwapChain()) {
++        RecreateSwapChain(m_vsync);
++        if (!m_presenter->hasSwapChain())
++          return DXGI_STATUS_OCCLUDED;
++      }
++#else
+       if (!m_presenter->hasSwapChain())
+         return DXGI_STATUS_OCCLUDED;
++#endif
+ 
+       // Presentation semaphores and WSI swap chain image
+       vk::PresenterInfo info = m_presenter->info();
+@@ -283,6 +313,18 @@
+ 
+       VkResult status = m_presenter->acquireNextImage(sync, imageIndex);
+ 
++#ifdef __ANDROID__
++      int retries = 0;
++      while (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR && retries++ < 2) {
++        RecreateSwapChain(m_vsync);
++        if (!m_presenter->hasSwapChain())
++          return DXGI_STATUS_OCCLUDED;
++        info = m_presenter->info();
++        status = m_presenter->acquireNextImage(sync, imageIndex);
++      }
++      if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)
++        return DXGI_STATUS_OCCLUDED;
++#else
+       while (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) {
+         RecreateSwapChain(m_vsync);
+ 
+@@ -292,6 +334,7 @@
+         info = m_presenter->info();
+         status = m_presenter->acquireNextImage(sync, imageIndex);
+       }
++#endif
+ 
+       // Resolve back buffer if it is multisampled. We
+       // only have to do it only for the first frame.
+@@ -371,8 +414,17 @@
+     presenterDesc.numPresentModes = PickPresentModes(Vsync, presenterDesc.presentModes);
+     presenterDesc.fullScreenExclusive = PickFullscreenMode();
+ 
++#ifdef __ANDROID__
++    if (m_presenter->recreateSwapChain(presenterDesc) != VK_SUCCESS) {
++      Logger::warn("D3D11SwapChain: Swap chain recreation deferred (surface unavailable)");
++      return;
++    }
++    if (!m_presenter->hasSwapChain())
++      return;
++#else
+     if (m_presenter->recreateSwapChain(presenterDesc) != VK_SUCCESS)
+       throw DxvkError("D3D11SwapChain: Failed to recreate swap chain");
++#endif
+     
+     CreateRenderTargetViews();
+   }
+@@ -415,6 +467,9 @@
+     
+     m_presenter->setFrameRateLimit(m_parent->GetOptions()->maxFrameRate);
+     m_presenter->setFrameRateLimiterRefreshRate(m_displayRefreshRate);
++#ifdef __ANDROID__
++    m_surfaceEpoch = g_dxvk_surface_epoch.load(std::memory_order_acquire);
++#endif
+ 
+     CreateRenderTargetViews();
+   }

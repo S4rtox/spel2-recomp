@@ -30,6 +30,7 @@ public final class AppPrefs {
     public static final String KEY_VSYNC_MODE = "vsync_mode";           // auto | on | off
     public static final String KEY_SAFE_AREA_MODE = "safe_area_mode";   // full | safe
     public static final String KEY_RENDER_SCALE = "render_scale_mode";  // 720p | native
+    public static final String KEY_PERF_OVERLAY = "perf_overlay_mode";  // off | fps | verbose
 
     public static final String KEY_POS_DPAD_X = "pos_dpad_x";
     public static final String KEY_POS_DPAD_Y = "pos_dpad_y";
@@ -181,6 +182,10 @@ public final class AppPrefs {
 
     public String getRenderScaleMode() {
         return getString(KEY_RENDER_SCALE, "720p");
+    }
+
+    public String getPerfOverlayMode() {
+        return getString(KEY_PERF_OVERLAY, "off");
     }
 
     public synchronized void resetTouchLayout() {

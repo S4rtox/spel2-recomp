@@ -180,17 +180,20 @@ if [[ "$BUNDLE_EXE" -eq 1 ]]; then
   APK_ARGS+=(--bundle-exe)
 fi
 
+EXPECTED_DXVK_STAMP="$(cat "$REPO_ROOT"/patches/dxvk/*.patch | sha256sum | awk '{print $1}')"
+CURRENT_DXVK_STAMP="$(cat "$REPO_ROOT/build/android/src/dxvk-native/.spel2_patch_stamp" 2>/dev/null || true)"
+
 if [[ "$NO_FMOD" -eq 1 ]]; then
-  SPELUNKY2_DIR="$GAME_DIR" ./scripts/dk android bash -euo pipefail -c '
-    if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]]; then
+  SPELUNKY2_DIR="$GAME_DIR" ./scripts/dk android env "EXPECTED_DXVK_STAMP=$EXPECTED_DXVK_STAMP" "CURRENT_DXVK_STAMP=$CURRENT_DXVK_STAMP" bash -euo pipefail -c '
+    if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]] || [[ "$CURRENT_DXVK_STAMP" != "$EXPECTED_DXVK_STAMP" ]]; then
       ./scripts/build_android_deps.sh
     fi
     ./scripts/build_android_apk.sh "$@"
   ' _ "${APK_ARGS[@]}"
 else
   SPELUNKY2_DIR="$GAME_DIR" FMOD_SDK_DIR="$FMOD_MOUNT_DIR" ./scripts/dk android \
-    "${FMOD_CONTAINER_ENV[@]}" bash -euo pipefail -c '
-      if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]]; then
+    "${FMOD_CONTAINER_ENV[@]}" env "EXPECTED_DXVK_STAMP=$EXPECTED_DXVK_STAMP" "CURRENT_DXVK_STAMP=$CURRENT_DXVK_STAMP" bash -euo pipefail -c '
+      if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]] || [[ "$CURRENT_DXVK_STAMP" != "$EXPECTED_DXVK_STAMP" ]]; then
         ./scripts/build_android_deps.sh
       fi
       ./scripts/build_android_apk.sh "$@"

@@ -15,6 +15,36 @@ public final class NativeBridge {
     public static native boolean nativeHasPhysicalGamepad();
     public static native void nativeRegisterActivity(Object activity);
     public static native void nativeUnregisterActivity();
+    public static native void nativeSetAudioSuspended(boolean suspended);
+    public static native void nativeSetSurfaceActive(boolean active);
+    public static native String nativeGetPerfOverlayText(int mode);
+
+    public static void setAudioSuspended(boolean suspended) {
+        try {
+            nativeSetAudioSuspended(suspended);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    public static void setSurfaceActive(boolean active) {
+        try {
+            nativeSetSurfaceActive(active);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    public static String getPerfOverlayText(String mode) {
+        int m = 0;
+        if ("fps".equalsIgnoreCase(mode)) {
+            m = 1;
+        } else if ("verbose".equalsIgnoreCase(mode)) {
+            m = 2;
+        }
+        try {
+            String s = nativeGetPerfOverlayText(m);
+            return s != null ? s : "";
+        } catch (UnsatisfiedLinkError ignored) {
+            return "";
+        }
+    }
 
     public static void registerActivity(Object activity) {
         try {

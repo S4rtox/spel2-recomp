@@ -105,6 +105,8 @@ using FnCoreGetAdvSettings = int (*)(void*, void*);
 using FnCoreSetAdvSettings = int (*)(void*, void*);
 using FnCoreSetSoftwareFormat = int (*)(void*, int, int, int);
 using FnCoreSetOutput = int (*)(void*, int);
+using FnCoreMixerSuspend = int (*)(void*);
+using FnCoreMixerResume = int (*)(void*);
 
 struct FmodApi {
   bool init_attempted = false;
@@ -134,10 +136,14 @@ struct FmodApi {
   FnCoreSetAdvSettings core_set_adv = nullptr;
   FnCoreSetSoftwareFormat core_set_sw_fmt = nullptr;
   FnCoreSetOutput core_set_output = nullptr;
+  FnCoreMixerSuspend core_mixer_suspend = nullptr;
+  FnCoreMixerResume core_mixer_resume = nullptr;
 };
 
 std::mutex g_mu;
 FmodApi g_api;
+void* g_core_system = nullptr;
+bool g_audio_suspended = false;
 std::unordered_map<gaddr, void*> g_guest_to_native;
 std::unordered_map<void*, gaddr> g_native_to_guest;
 std::unordered_map<gaddr, std::string> g_bus_paths;
@@ -183,6 +189,11 @@ bool LoadFmodSymbols(void* lc, void* ls) {
   ok &= LoadSym(lc, "FMOD_System_SetAdvancedSettings", &g_api.core_set_adv);
   ok &= LoadSym(lc, "FMOD_System_SetSoftwareFormat", &g_api.core_set_sw_fmt);
   ok &= LoadSym(lc, "FMOD_System_SetOutput", &g_api.core_set_output);
+  // Optional mixer lifecycle hooks (non-fatal if absent in older SDKs).
+  g_api.core_mixer_suspend = reinterpret_cast<FnCoreMixerSuspend>(
+      dlsym(lc, "FMOD_System_MixerSuspend"));
+  g_api.core_mixer_resume = reinterpret_cast<FnCoreMixerResume>(
+      dlsym(lc, "FMOD_System_MixerResume"));
   if (!ok) {
     dlclose(ls);
     dlclose(lc);
@@ -370,7 +381,28 @@ HLE_NAMED_X(kStudioDll,
                             uint32_t(Arg(c, 3)), extra);
     }
   }
+  if (r == 0) {
+    void* core = nullptr;
+    if (g_api.studio_get_core(sys, &core) == 0 && core) {
+      g_core_system = core;
+      if (g_audio_suspended && g_api.core_mixer_suspend) {
+        g_api.core_mixer_suspend(g_core_system);
+      }
+    }
+  }
   return uint32_t(r);
+}
+
+extern "C" void spel2_fmod_set_suspended(bool suspended) {
+  std::lock_guard<std::mutex> l(g_mu);
+  if (g_audio_suspended == suspended) return;
+  g_audio_suspended = suspended;
+  if (!g_api.loaded || !g_core_system) return;
+  if (suspended) {
+    if (g_api.core_mixer_suspend) g_api.core_mixer_suspend(g_core_system);
+  } else {
+    if (g_api.core_mixer_resume) g_api.core_mixer_resume(g_core_system);
+  }
 }
 
 // FMOD::Studio::System::getCoreSystem(FMOD::System** system) const
@@ -388,6 +420,12 @@ HLE_NAMED_X(kStudioDll,
   if (!sys) return kFmodErrNotReady;
   void* core = nullptr;
   int r = g_api.studio_get_core(sys, &core);
+  if (r == 0 && core) {
+    g_core_system = core;
+    if (g_audio_suspended && g_api.core_mixer_suspend) {
+      g_api.core_mixer_suspend(g_core_system);
+    }
+  }
   Wr64(out, r == 0 ? WrapHandleLocked(core) : 0);
   return uint32_t(r);
 }

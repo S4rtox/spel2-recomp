@@ -20,6 +20,9 @@ void spel2_touch_set_enabled(bool enabled);
 void spel2_touch_set_state(uint32_t buttons, int16_t lx, int16_t ly,
                            uint8_t lt, uint8_t rt);
 bool spel2_has_physical_gamepad();
+void spel2_fmod_set_suspended(bool suspended);
+void spel2_android_set_surface_active(bool active);
+void spel2_get_perf_overlay_text(int mode, char* out, size_t cap);
 
 void spel2_android_on_gamepad_changed(bool connected) {
   JavaVM* vm = nullptr;
@@ -127,5 +130,23 @@ Java_com_spel2recomp_app_NativeBridge_nativeSetTouchState(JNIEnv*, jclass,
 JNIEXPORT jboolean JNICALL
 Java_com_spel2recomp_app_NativeBridge_nativeHasPhysicalGamepad(JNIEnv*, jclass) {
   return spel2_has_physical_gamepad() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_spel2recomp_app_NativeBridge_nativeSetAudioSuspended(JNIEnv*, jclass, jboolean suspended) {
+  spel2_fmod_set_suspended(suspended == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_spel2recomp_app_NativeBridge_nativeSetSurfaceActive(JNIEnv*, jclass, jboolean active) {
+  spel2_android_set_surface_active(active == JNI_TRUE);
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_spel2recomp_app_NativeBridge_nativeGetPerfOverlayText(JNIEnv* env, jclass, jint mode) {
+  char buf[384];
+  buf[0] = '\0';
+  spel2_get_perf_overlay_text(int(mode), buf, sizeof(buf));
+  return env ? env->NewStringUTF(buf) : nullptr;
 }
 }  // extern "C"

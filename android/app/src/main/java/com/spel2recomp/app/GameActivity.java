@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.input.InputManager;
 import android.net.Uri;
@@ -18,6 +19,7 @@ import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.SurfaceHolder;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -80,6 +82,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     private TouchIconRenderer iconRenderer;
     private TouchOverlayView touchOverlay;
     private ImageView settingsButton;
+    private TextView perfOverlayView;
     private LinearLayout editorToolbar;
     private TextView editorSelLabel;
     private TextView editorToggleBtn;
@@ -87,10 +90,49 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     private TextView editorDelBtn;
     private InputManager inputManager;
     private volatile boolean nativeGamepadConnected = false;
+    private boolean activityResumed = false;
     private boolean loggedGamepadState = false;
     private boolean lastAndroidGamepadState = false;
     private boolean lastNativeGamepadState = false;
     private final Runnable recheckGamepadRunnable = this::updateTouchOverlayVisibility;
+    private final Runnable perfOverlayRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!activityResumed || perfOverlayView == null || prefs == null) return;
+            String mode = prefs.getPerfOverlayMode();
+            if ("off".equalsIgnoreCase(mode)) {
+                perfOverlayView.setVisibility(View.GONE);
+                NativeBridge.getPerfOverlayText("off");
+                return;
+            }
+            String txt = NativeBridge.getPerfOverlayText(mode);
+            if (!txt.isEmpty()) {
+                perfOverlayView.setText(txt);
+                perfOverlayView.setVisibility(View.VISIBLE);
+            }
+            if (mLayout != null) {
+                mLayout.postDelayed(this, 500L);
+            }
+        }
+    };
+    private final SurfaceHolder.Callback surfaceLifecycleCallback = new SurfaceHolder.Callback() {
+        @Override
+        public void surfaceCreated(SurfaceHolder holder) {
+            NativeBridge.setSurfaceActive(true);
+        }
+
+        @Override
+        public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+            if (width > 0 && height > 0) {
+                NativeBridge.setSurfaceActive(true);
+            }
+        }
+
+        @Override
+        public void surfaceDestroyed(SurfaceHolder holder) {
+            NativeBridge.setSurfaceActive(false);
+        }
+    };
 
     @Override
     protected String[] getLibraries() {
@@ -133,6 +175,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         initFmod();
         syncNativeSettings();
         NativeBridge.registerActivity(this);
+        if (mSurface != null && mSurface.getHolder() != null) {
+            mSurface.getHolder().addCallback(surfaceLifecycleCallback);
+        }
         attachOverlayAndMenuButton();
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         updateTouchOverlayVisibility();
@@ -141,18 +186,24 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        NativeBridge.setAudioSuspended(false);
         if (prefs != null) prefs.reload();
         syncNativeSettings();
         if (inputManager != null) {
             inputManager.registerInputDeviceListener(this, null);
         }
         updateTouchOverlayVisibility();
+        updatePerfOverlaySchedule();
     }
 
     @Override
     protected void onPause() {
+        activityResumed = false;
+        NativeBridge.setAudioSuspended(true);
         if (mLayout != null) {
             mLayout.removeCallbacks(recheckGamepadRunnable);
+            mLayout.removeCallbacks(perfOverlayRunnable);
         }
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(this);
@@ -161,6 +212,12 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             touchOverlay.clearInputs();
         }
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        NativeBridge.setAudioSuspended(true);
+        super.onStop();
     }
 
     /**
@@ -247,6 +304,42 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         barLp.addRule(RelativeLayout.CENTER_HORIZONTAL);
         barLp.topMargin = Math.round(10 * d);
         mLayout.addView(editorToolbar, barLp);
+
+        // Lightweight top-left FPS / Verbose stats HUD (View.GONE when off)
+        perfOverlayView = new TextView(this);
+        perfOverlayView.setTypeface(Typeface.MONOSPACE);
+        perfOverlayView.setTextSize(11f);
+        perfOverlayView.setTextColor(Color.rgb(248, 232, 196));
+        perfOverlayView.setPadding(Math.round(8 * d), Math.round(5 * d), Math.round(8 * d), Math.round(5 * d));
+        perfOverlayView.setFocusable(false);
+        perfOverlayView.setClickable(false);
+        GradientDrawable hudBg = new GradientDrawable();
+        hudBg.setCornerRadius(8 * d);
+        hudBg.setColor(0xAA14110E);
+        hudBg.setStroke(Math.max(1, Math.round(1f * d)), 0x66DAAC52);
+        perfOverlayView.setBackground(hudBg);
+        perfOverlayView.setVisibility(View.GONE);
+        RelativeLayout.LayoutParams hudLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hudLp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+        hudLp.addRule(RelativeLayout.ALIGN_PARENT_LEFT);
+        hudLp.topMargin = Math.round(10 * d);
+        hudLp.leftMargin = Math.round(10 * d);
+        mLayout.addView(perfOverlayView, hudLp);
+    }
+
+    private void updatePerfOverlaySchedule() {
+        if (mLayout == null || perfOverlayView == null || prefs == null) return;
+        mLayout.removeCallbacks(perfOverlayRunnable);
+        String mode = prefs.getPerfOverlayMode();
+        if ("off".equalsIgnoreCase(mode)) {
+            perfOverlayView.setVisibility(View.GONE);
+            NativeBridge.getPerfOverlayText("off");
+            return;
+        }
+        if (activityResumed) {
+            mLayout.post(perfOverlayRunnable);
+        }
     }
 
     private void refreshSettingsMedallion() {
@@ -397,6 +490,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     private void exitEditModeUi() {
         if (editorToolbar != null) editorToolbar.setVisibility(View.GONE);
+        refreshSettingsMedallion();
         if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
         updateTouchOverlayVisibility();
     }
@@ -410,6 +504,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 if (touchOverlay != null) touchOverlay.reloadPrefs();
                 refreshSettingsMedallion();
                 updateTouchOverlayVisibility();
+                updatePerfOverlaySchedule();
             }
 
             @Override
@@ -417,6 +512,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 if (touchOverlay == null) return;
                 touchOverlay.setVisibility(View.VISIBLE);
                 touchOverlay.reloadPrefs();
+                refreshSettingsMedallion();
                 touchOverlay.setEditMode(true);
                 NativeBridge.setTouchEnabled(false);
                 if (settingsButton != null) settingsButton.setVisibility(View.GONE);
@@ -960,9 +1056,15 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     @Override
     protected void onDestroy() {
+        activityResumed = false;
         if (mLayout != null) {
             mLayout.removeCallbacks(recheckGamepadRunnable);
+            mLayout.removeCallbacks(perfOverlayRunnable);
         }
+        if (mSurface != null && mSurface.getHolder() != null) {
+            mSurface.getHolder().removeCallback(surfaceLifecycleCallback);
+        }
+        NativeBridge.setAudioSuspended(true);
         NativeBridge.unregisterActivity();
         if (iconRenderer != null) {
             iconRenderer.release();

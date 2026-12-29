@@ -43,6 +43,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -444,8 +445,37 @@ std::atomic<uint64_t> g_prof_queries{0};
 std::atomic<uint32_t> g_rt_created_count{0};
 std::atomic<uint32_t> g_rt_max_w{0};
 std::atomic<uint32_t> g_rt_max_h{0};
+std::atomic<uint32_t> g_sc_w{0};
+std::atomic<uint32_t> g_sc_h{0};
+std::atomic<bool> g_perf_overlay_active{false};
+
+struct PerfOverlaySnapshot {
+  bool valid = false;
+  double fps = 0.0;
+  double frame_ms = 0.0;
+  double sim_ms = 0.0;
+  double bridge_ms = 0.0;
+  double map_ms = 0.0;
+  double map_kb = 0.0;
+  double map_calls = 0.0;
+  double present_ms = 0.0;
+  double draws = 0.0;
+  double rt = 0.0;
+  double clr = 0.0;
+  double disc = 0.0;
+  double submits = 0.0;
+  uint32_t sc_w = 0;
+  uint32_t sc_h = 0;
+};
+
+std::mutex g_perf_snap_mu;
+PerfOverlaySnapshot g_perf_snap;
+
 #ifdef __ANDROID__
 std::atomic<bool> g_android_fullscreen{false};
+std::atomic<bool> g_android_surface_active{true};
+std::atomic<uint64_t> g_android_surface_gen{0};
+uint64_t g_last_surface_gen = 0;
 uint64_t g_prof_prev_submits = 0;
 
 uint64_t DxvkQueueSubmitCount() {
@@ -458,7 +488,67 @@ uint64_t DxvkQueueSubmitCount() {
   }();
   return fn ? fn() : 0ull;
 }
+
+void DxvkNotifySurfaceRecreated() {
+  using Fn = void (*)();
+  static const Fn fn = []() -> Fn {
+    void* h = dlopen("libdxvk_d3d11.so", RTLD_NOLOAD | RTLD_LAZY);
+    void* sym = h ? dlsym(h, "dxvk_android_notify_surface_recreated") : nullptr;
+    if (!sym) sym = dlsym(RTLD_DEFAULT, "dxvk_android_notify_surface_recreated");
+    return reinterpret_cast<Fn>(sym);
+  }();
+  if (fn) fn();
+}
+
+extern "C" void spel2_android_set_surface_active(bool active) {
+  if (!active) {
+    g_android_surface_active.store(false, std::memory_order_release);
+  } else {
+    g_android_surface_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_android_surface_active.store(true, std::memory_order_release);
+  }
+}
 #endif
+
+extern "C" void spel2_get_perf_overlay_text(int mode, char* out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  g_perf_overlay_active.store(mode > 0, std::memory_order_relaxed);
+  if (mode <= 0) return;
+
+  PerfOverlaySnapshot snap;
+  {
+    std::lock_guard<std::mutex> l(g_perf_snap_mu);
+    snap = g_perf_snap;
+  }
+  if (!snap.valid) return;
+
+  if (mode == 1) {
+    std::snprintf(out, cap, "%.1f FPS  %.1f ms", snap.fps, snap.frame_ms);
+  } else {
+#ifdef __ANDROID__
+    std::snprintf(out, cap,
+                  "%.1f FPS (%.2f ms)  %ux%u\n"
+                  "sim %.2f | d3d %.2f | pres %.2f\n"
+                  "map %.2fms (%.0fKB/%.0f) draws %.0f\n"
+                  "rt %.0f clr %.0f disc %.0f sub %.1f",
+                  snap.fps, snap.frame_ms, snap.sc_w, snap.sc_h,
+                  snap.sim_ms, snap.bridge_ms, snap.present_ms,
+                  snap.map_ms, snap.map_kb, snap.map_calls, snap.draws,
+                  snap.rt, snap.clr, snap.disc, snap.submits);
+#else
+    std::snprintf(out, cap,
+                  "%.1f FPS (%.2f ms)  %ux%u\n"
+                  "sim %.2f | d3d %.2f | pres %.2f\n"
+                  "map %.2fms (%.0fKB/%.0f) draws %.0f\n"
+                  "rt %.0f clr %.0f disc %.0f",
+                  snap.fps, snap.frame_ms, snap.sc_w, snap.sc_h,
+                  snap.sim_ms, snap.bridge_ms, snap.present_ms,
+                  snap.map_ms, snap.map_kb, snap.map_calls, snap.draws,
+                  snap.rt, snap.clr, snap.disc);
+#endif
+  }
+}
 uint64_t g_prof_win_start_ns = 0;
 uint64_t g_prof_win_present_ns = 0;
 uint64_t g_prof_win_frames = 0;
@@ -1516,6 +1606,8 @@ HLE64(kDxgiDll, __dxgi_factory_create_swapchain, kCdecl) {
   HRESULT hr = f->CreateSwapChain(dev, &desc, &sc);
   if (SUCCEEDED(hr) && sc) {
     Wr64(ppv, WrapCom(sc, ComKind::DxgiSwapChain));
+    g_sc_w.store(desc.BufferDesc.Width, std::memory_order_relaxed);
+    g_sc_h.store(desc.BufferDesc.Height, std::memory_order_relaxed);
     std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u)\n",
                  desc.BufferDesc.Width, desc.BufferDesc.Height, uint32_t(desc.BufferDesc.Format));
     RecordMethod("IDXGIFactory::CreateSwapChain");
@@ -1770,17 +1862,36 @@ HLE64(kDxgiDll, __dxgi_sc_get_device, kCdecl) {
 HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
   auto* sc = Unwrap<IDXGISwapChain>(Arg(c, 0));
   if (!sc) return kEInvalidArg;
+#ifdef __ANDROID__
+  if (!g_android_surface_active.load(std::memory_order_acquire)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    g_prof_win_start_ns = 0;
+    g_prof_win_present_ns = 0;
+    g_prof_win_frames = 0;
+    return kSOk;
+  }
+  const uint64_t cur_gen = g_android_surface_gen.load(std::memory_order_acquire);
+  if (cur_gen != g_last_surface_gen) {
+    DxvkNotifySurfaceRecreated();
+    g_last_surface_gen = cur_gen;
+    g_prof_win_start_ns = 0;
+    g_prof_win_present_ns = 0;
+    g_prof_win_frames = 0;
+  }
+#endif
   const uint64_t upcoming = g_frame_count.load(std::memory_order_relaxed) + 1;
   RecordMethod("IDXGISwapChain::Present");
   if (DumpBmpPath() && upcoming == ManifestTargetFrame()) {
     DumpBackbufferBmp(sc, upcoming);
   }
-  uint64_t present_t0 = ProfileEnabled() ? NowNs() : 0;
+  const bool hud_on = g_perf_overlay_active.load(std::memory_order_relaxed);
+  const bool prof_on = ProfileEnabled() || hud_on;
+  uint64_t present_t0 = prof_on ? NowNs() : 0;
   uint32_t sync_interval = uint32_t(Arg(c, 1));
   const int vsync_ov = VsyncOverride();
   if (vsync_ov >= 0) sync_interval = uint32_t(vsync_ov);
   HRESULT hr = sc->Present(sync_interval, uint32_t(Arg(c, 2)));
-  if (ProfileEnabled()) {
+  if (prof_on) {
     uint64_t present_t1 = NowNs();
     if (g_prof_win_start_ns == 0) {
       g_prof_win_start_ns = present_t0;
@@ -1789,8 +1900,9 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
 #endif
     }
     g_prof_win_present_ns += (present_t1 - present_t0);
+    const uint64_t win_ns = hud_on ? 500000000ull : 1000000000ull;
     if (++g_prof_win_frames >= 60 ||
-        (present_t1 - g_prof_win_start_ns) >= 1000000000ull) {
+        (present_t1 - g_prof_win_start_ns) >= win_ns) {
       double inv = 1.0 / double(g_prof_win_frames);
       double total_ms = double(present_t1 - g_prof_win_start_ns) * 1e-6;
       double frame_ms = total_ms * inv;
@@ -1807,34 +1919,58 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
       double discards = double(g_prof_discards.exchange(0, std::memory_order_relaxed)) * inv;
       double flushes = double(g_prof_flushes.exchange(0, std::memory_order_relaxed)) * inv;
       double queries = double(g_prof_queries.exchange(0, std::memory_order_relaxed)) * inv;
+      double submits = 0.0;
 #ifdef __ANDROID__
       const uint64_t cur_submits = DxvkQueueSubmitCount();
-      double submits = double(cur_submits - g_prof_prev_submits) * inv;
+      submits = double(cur_submits - g_prof_prev_submits) * inv;
       g_prof_prev_submits = cur_submits;
-      if (flushes > 0.0 || queries > 0.0) {
-        std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f flush=%.1f q=%.1f)\n",
-                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, discards, submits, flushes, queries);
-      } else {
-        std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f)\n",
-                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, discards, submits);
-      }
-#else
-      if (flushes > 0.0 || queries > 0.0) {
-        std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f flush=%.1f q=%.1f)\n",
-                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, discards, flushes, queries);
-      } else {
-        std::fprintf(stderr,
-                     "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f)\n",
-                     fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
-                     present_ms, draw_calls, rt_switches, clears, discards);
-      }
 #endif
+      {
+        std::lock_guard<std::mutex> l(g_perf_snap_mu);
+        g_perf_snap.valid = true;
+        g_perf_snap.fps = fps;
+        g_perf_snap.frame_ms = frame_ms;
+        g_perf_snap.sim_ms = sim_ms;
+        g_perf_snap.bridge_ms = bridge_ms;
+        g_perf_snap.map_ms = map_ms;
+        g_perf_snap.map_kb = map_kb;
+        g_perf_snap.map_calls = map_calls;
+        g_perf_snap.present_ms = present_ms;
+        g_perf_snap.draws = draw_calls;
+        g_perf_snap.rt = rt_switches;
+        g_perf_snap.clr = clears;
+        g_perf_snap.disc = discards;
+        g_perf_snap.submits = submits;
+        g_perf_snap.sc_w = g_sc_w.load(std::memory_order_relaxed);
+        g_perf_snap.sc_h = g_sc_h.load(std::memory_order_relaxed);
+      }
+      if (ProfileEnabled()) {
+#ifdef __ANDROID__
+        if (flushes > 0.0 || queries > 0.0) {
+          std::fprintf(stderr,
+                       "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f flush=%.1f q=%.1f)\n",
+                       fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                       present_ms, draw_calls, rt_switches, clears, discards, submits, flushes, queries);
+        } else {
+          std::fprintf(stderr,
+                       "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f submits=%.1f)\n",
+                       fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                       present_ms, draw_calls, rt_switches, clears, discards, submits);
+        }
+#else
+        if (flushes > 0.0 || queries > 0.0) {
+          std::fprintf(stderr,
+                       "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f flush=%.1f q=%.1f)\n",
+                       fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                       present_ms, draw_calls, rt_switches, clears, discards, flushes, queries);
+        } else {
+          std::fprintf(stderr,
+                       "[profile] fps=%.1f frame=%.2fms (sim=%.2fms d3d_bridge=%.2fms [map=%.2fms %.0fKB/%.1f] present=%.2fms draws=%.1f rt=%.1f clr=%.1f disc=%.1f)\n",
+                       fps, frame_ms, sim_ms, bridge_ms, map_ms, map_kb, map_calls,
+                       present_ms, draw_calls, rt_switches, clears, discards);
+        }
+#endif
+      }
       g_prof_win_start_ns = present_t1;
       g_prof_win_present_ns = 0;
       g_prof_win_frames = 0;
@@ -1950,6 +2086,8 @@ HLE64(kDxgiDll, __dxgi_sc_resize_buffers, kCdecl) {
     std::fprintf(stderr, "[dxgi] SwapChain ResizeBuffers(%ux%u, fmt=%u) ignored/kept\n", w, h, fmt);
     return kSOk;
   }
+  g_sc_w.store(w, std::memory_order_relaxed);
+  g_sc_h.store(h, std::memory_order_relaxed);
   std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u) [ResizeBuffers]\n", w, h, fmt);
   return uint32_t(sc->ResizeBuffers(uint32_t(Arg(c, 1)), w, h, DXGI_FORMAT(fmt),
                                     uint32_t(Arg(c, 5))));
@@ -3699,6 +3837,8 @@ HLE64(kD3d11Dll, D3D11CreateDeviceAndSwapChain, 12) {
   if (p_fl && SUCCEEDED(hr)) Wr32(p_fl, uint32_t(out_fl));
   if (pp_ctx) Wr64(pp_ctx, (SUCCEEDED(hr) && ctx) ? WrapCom(ctx, ComKind::D3dContext) : 0);
   if (SUCCEEDED(hr) && sc && sc_desc_va) {
+    g_sc_w.store(sc_desc.BufferDesc.Width, std::memory_order_relaxed);
+    g_sc_h.store(sc_desc.BufferDesc.Height, std::memory_order_relaxed);
     std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u)\n",
                  sc_desc.BufferDesc.Width, sc_desc.BufferDesc.Height,
                  uint32_t(sc_desc.BufferDesc.Format));

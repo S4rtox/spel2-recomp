@@ -72,7 +72,7 @@ public final class TouchIconRenderer {
 
     public TouchIconRenderer(Context ctx) {
         this.ctx = ctx.getApplicationContext();
-        reloadTheme("sprites");
+        forceReloadTheme("sprites");
     }
 
     public static boolean hasBundledSprites(Context ctx) {
@@ -104,6 +104,16 @@ public final class TouchIconRenderer {
     }
 
     public void reloadTheme(String newTheme) {
+        String normalized = (newTheme == null || newTheme.isEmpty()) ? "sprites" : newTheme;
+        if (normalized.equalsIgnoreCase(this.theme)
+                && !"custom".equalsIgnoreCase(normalized)
+                && !composedCache.isEmpty()) {
+            return;
+        }
+        forceReloadTheme(normalized);
+    }
+
+    public void forceReloadTheme(String newTheme) {
         this.theme = (newTheme == null || newTheme.isEmpty()) ? "sprites" : newTheme;
         release();
         indexCustomSkinDir(AppPrefs.getInternalSkinDir(ctx));
@@ -126,13 +136,9 @@ public final class TouchIconRenderer {
     }
 
     public void release() {
-        for (Bitmap bmp : composedCache.values()) {
-            if (bmp != null && !bmp.isRecycled()) bmp.recycle();
-        }
+        // Do NOT call Bitmap.recycle() here: cached medallions may still be held by
+        // ImageView (settingsButton) or queued HWUI DisplayLists during visibility transitions.
         composedCache.clear();
-        for (Bitmap bmp : rawIconCache.values()) {
-            if (bmp != null && !bmp.isRecycled()) bmp.recycle();
-        }
         rawIconCache.clear();
         customFileIndex.clear();
     }

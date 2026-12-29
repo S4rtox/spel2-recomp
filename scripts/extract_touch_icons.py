@@ -23,14 +23,14 @@ import audit_assets as aa  # noqa: E402
 # (output_name, bundle_path, chunk_size, x0, y0, x1, y1)
 # Coordinates verified against modlunky2 sprite definitions and in-memory alpha coverage.
 TILE_SPECS: tuple[tuple[str, bytes, int, int, int, int, int], ...] = (
-    ("jump", b"Data/Textures/items.DDS", 128, 7, 2, 8, 3),        # spring_shoes
-    ("whip", b"Data/Textures/char_yellow.DDS", 128, 12, 12, 13, 13),  # whip_3
-    ("bomb", b"Data/Textures/items.DDS", 128, 0, 5, 1, 6),        # bomb
-    ("rope", b"Data/Textures/items.DDS", 128, 0, 6, 1, 7),        # rope_pile
-    ("door", b"Data/Textures/floor_cave.DDS", 128, 8, 6, 10, 8),  # door2
-    ("run", b"Data/Textures/items.DDS", 128, 6, 2, 7, 3),         # spike_shoes
-    ("journal", b"Data/Textures/hud.DDS", 32, 14, 10, 16, 12),    # hud_note
-    ("lt", b"Data/Textures/items.DDS", 128, 3, 2, 4, 3),          # compass
+    ("jump", b"Data/Textures/items.DDS", 128, 7, 2, 8, 3),            # spring_shoes
+    ("whip", b"Data/Textures/char_yellow.DDS", 128, 10, 12, 11, 13),  # whip_1
+    ("bomb", b"Data/Textures/items.DDS", 128, 0, 5, 1, 6),            # bomb
+    ("rope", b"Data/Textures/char_yellow.DDS", 128, 12, 9, 13, 10),   # rope_coiled
+    ("door", b"Data/Textures/floor_cave.DDS", 128, 8, 6, 10, 8),      # door2
+    ("run", b"Data/Textures/items.DDS", 128, 6, 2, 7, 3),             # spike_shoes
+    ("journal", b"Data/Textures/hud.DDS", 32, 14, 10, 16, 12),        # hud_note
+    ("lt", b"Data/Textures/items.DDS", 128, 3, 2, 4, 3),              # compass
 )
 
 
