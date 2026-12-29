@@ -1,4 +1,8 @@
-cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.22)
+if(POLICY CMP0091)
+  cmake_policy(SET CMP0091 NEW)
+endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 project(spel2_portable_host LANGUAGES C CXX)
 
 include(FetchContent)
@@ -38,7 +42,9 @@ target_include_directories(recomp_lift PRIVATE
 target_compile_features(recomp_lift PRIVATE cxx_std_20)
 target_link_libraries(recomp_lift PRIVATE Zydis)
 if(MSVC)
-  target_compile_options(recomp_lift PRIVATE /O2 /EHsc)
+  target_compile_options(recomp_lift PRIVATE
+    /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX
+    "/FI${CMAKE_CURRENT_SOURCE_DIR}/msvc_compat.h")
 endif()
 
 # Standalone spel2_precompile_dxbc (uses d3dcompiler_47.dll on Windows, libvkd3d-shader on Linux).
@@ -50,7 +56,7 @@ target_include_directories(spel2_precompile_dxbc PRIVATE "${REPO_ROOT}/src")
 target_compile_features(spel2_precompile_dxbc PRIVATE cxx_std_20)
 if(WIN32)
   if(MSVC)
-    target_compile_options(spel2_precompile_dxbc PRIVATE /O2 /EHsc)
+    target_compile_options(spel2_precompile_dxbc PRIVATE /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
   endif()
 else()
   find_package(PkgConfig REQUIRED)
