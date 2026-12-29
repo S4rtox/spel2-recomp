@@ -151,6 +151,38 @@ int main(int argc, char** argv)
     std::filesystem::create_directories(state_dir, ec);
     setenv("DXVK_STATE_CACHE_PATH", state_dir.c_str(), 0);
 #ifdef __ANDROID__
+    std::filesystem::path install_dir = state_dir / "install";
+    std::filesystem::path local_cfg_path = install_dir / "local.cfg";
+    if (!std::filesystem::exists(local_cfg_path, ec)) {
+      std::filesystem::create_directories(install_dir, ec);
+      std::ofstream cfg_out(local_cfg_path, std::ios::trunc);
+      if (cfg_out) {
+        cfg_out << "<Spelunky_2>\n"
+                   "    <config version=\"4\">\n"
+                   "        <window_scale>100</window_scale>\n"
+                   "        <resolution_scale>100</resolution_scale>\n"
+                   "        <resolutionx>0</resolutionx>\n"
+                   "        <resolutiony>0</resolutiony>\n"
+                   "        <frequency_numerator>0</frequency_numerator>\n"
+                   "        <frequency_denominator>0</frequency_denominator>\n"
+                   "        <window_mode>0</window_mode>\n"
+                   "        <vsync>1</vsync>\n"
+                   "        <monitor>255</monitor>\n"
+                   "        <vfx>0</vfx>\n"
+                   "        <brightness>8</brightness>\n"
+                   "        <sound_enabled>1</sound_enabled>\n"
+                   "        <sound_volume>5</sound_volume>\n"
+                   "        <music_enabled>1</music_enabled>\n"
+                   "        <music_volume>5</music_volume>\n"
+                   "        <master_enabled>1</master_enabled>\n"
+                   "        <master_volume>50</master_volume>\n"
+                   "        <overscan>0</overscan>\n"
+                   "        <current_profile>0</current_profile>\n"
+                   "        <prev_language>0</prev_language>\n"
+                   "    </config>\n"
+                   "</Spelunky_2>\n";
+      }
+    }
     if (!std::getenv("DXVK_CONFIG_FILE")) {
       std::filesystem::path conf_path = state_dir / "dxvk.conf";
       std::ofstream conf(conf_path, std::ios::trunc);
