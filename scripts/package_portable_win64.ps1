@@ -78,7 +78,9 @@ if (Test-Path -LiteralPath (Join-Path $Llvm "bin\clang.exe")) {
     Copy-Item -LiteralPath (Join-Path $Llvm "bin\clang.exe") -Destination (Join-Path $Stage "ndk\bin\clang.exe") -Force
 }
 Copy-Item -LiteralPath (Join-Path $Llvm "bin\clang++.exe") -Destination (Join-Path $Stage "ndk\bin\clang++.exe") -Force
-Copy-Item -LiteralPath (Join-Path $Llvm "bin\lld.exe") -Destination (Join-Path $Stage "ndk\bin\lld.exe") -Force
+if (Test-Path -LiteralPath (Join-Path $Llvm "bin\lld.exe")) {
+    Copy-Item -LiteralPath (Join-Path $Llvm "bin\lld.exe") -Destination (Join-Path $Stage "ndk\bin\lld.exe") -Force
+}
 Copy-Item -LiteralPath (Join-Path $Llvm "bin\ld.lld.exe") -Destination (Join-Path $Stage "ndk\bin\ld.lld.exe") -Force
 Get-ChildItem -LiteralPath (Join-Path $Llvm "bin") -Filter "*.dll" | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Stage "ndk\bin\$($_.Name)") -Force
