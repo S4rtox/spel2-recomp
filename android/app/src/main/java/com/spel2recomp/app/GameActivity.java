@@ -84,6 +84,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     private TouchOverlayView touchOverlay;
     private ImageView settingsButton;
     private TextView perfOverlayView;
+    private RelativeLayout splashOverlay;
+    private boolean splashDismissed = false;
+    private final Runnable dismissSplashRunnable = this::dismissSplashOverlay;
     private LinearLayout editorToolbar;
     private TextView editorSelLabel;
     private TextView editorToggleBtn;
@@ -193,6 +196,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         syncNativeSettings();
         NativeBridge.registerActivity(this);
         attachOverlayAndMenuButton();
+        attachStartupSplash();
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         updateTouchOverlayVisibility();
     }
@@ -347,6 +351,108 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         hudLp.topMargin = Math.round(10 * d);
         hudLp.leftMargin = Math.round(10 * d);
         mLayout.addView(perfOverlayView, hudLp);
+    }
+
+    private void attachStartupSplash() {
+        if (mLayout == null) return;
+        final float d = getResources().getDisplayMetrics().density;
+        int pad = Math.round(28 * d);
+
+        splashOverlay = new RelativeLayout(this);
+        splashOverlay.setBackgroundColor(Color.parseColor("#0C0B0A"));
+        splashOverlay.setClickable(true);
+        splashOverlay.setFocusable(false);
+        splashOverlay.setPadding(pad, pad, pad, pad);
+
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+
+        TextView badge = new TextView(this);
+        badge.setText("OFFICIAL DOWNLOAD");
+        badge.setTextSize(12f);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setLetterSpacing(0.12f);
+        badge.setTextColor(Color.parseColor("#E6B85C"));
+        badge.setGravity(Gravity.CENTER);
+        center.addView(badge);
+
+        TextView repo = new TextView(this);
+        repo.setText("github.com/S4rtox/spel2-recomp");
+        repo.setTextSize(20f);
+        repo.setTypeface(Typeface.DEFAULT_BOLD);
+        repo.setTextColor(Color.WHITE);
+        repo.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams repoLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        repoLp.topMargin = Math.round(6 * d);
+        center.addView(repo, repoLp);
+
+        TextView safety = new TextView(this);
+        safety.setText("Free & open-source (BYOC).\nNever pay for this port or trust third-party pre-bundled APKs.");
+        safety.setTextSize(14f);
+        safety.setTextColor(Color.parseColor("#D6DCE8"));
+        safety.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams safetyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        safetyLp.topMargin = Math.round(10 * d);
+        center.addView(safety, safetyLp);
+
+        TextView hint = new TextView(this);
+        hint.setText("Tap anywhere or press any button to skip");
+        hint.setTextSize(12f);
+        hint.setTextColor(Color.parseColor("#8C95A6"));
+        hint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = Math.round(20 * d);
+        center.addView(hint, hintLp);
+
+        RelativeLayout.LayoutParams centerLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        centerLp.addRule(RelativeLayout.CENTER_IN_PARENT);
+        splashOverlay.addView(center, centerLp);
+
+        TextView legal = new TextView(this);
+        legal.setText("Unofficial community builder. Not affiliated with Mossmouth, BlitWorks, Valve, or Firelight Technologies.\nRequires your own legal copy of Spelunky 2 and official FMOD SDK. Do not redistribute built APKs.");
+        legal.setTextSize(10.5f);
+        legal.setTextColor(Color.parseColor("#7A8291"));
+        legal.setGravity(Gravity.CENTER);
+        RelativeLayout.LayoutParams legalLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        legalLp.addRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
+        legalLp.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        legalLp.bottomMargin = Math.round(6 * d);
+        splashOverlay.addView(legal, legalLp);
+
+        RelativeLayout.LayoutParams overlayLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        mLayout.addView(splashOverlay, overlayLp);
+
+        splashOverlay.setOnClickListener(v -> dismissSplashOverlay());
+        mLayout.postDelayed(dismissSplashRunnable, 3200L);
+    }
+
+    private void dismissSplashOverlay() {
+        if (splashDismissed || splashOverlay == null) return;
+        splashDismissed = true;
+        if (mLayout != null) {
+            mLayout.removeCallbacks(dismissSplashRunnable);
+        }
+        final RelativeLayout overlay = splashOverlay;
+        overlay.setOnClickListener(null);
+        overlay.animate()
+                .alpha(0f)
+                .setDuration(300L)
+                .withEndAction(() -> {
+                    if (mLayout != null) {
+                        mLayout.removeView(overlay);
+                    }
+                    if (splashOverlay == overlay) {
+                        splashOverlay = null;
+                    }
+                })
+                .start();
     }
 
     private void updatePerfOverlaySchedule() {
@@ -991,6 +1097,16 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
      */
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (!splashDismissed && splashOverlay != null && e != null) {
+            int kc = e.getKeyCode();
+            boolean isVolume = kc == KeyEvent.KEYCODE_VOLUME_UP
+                    || kc == KeyEvent.KEYCODE_VOLUME_DOWN
+                    || kc == KeyEvent.KEYCODE_VOLUME_MUTE;
+            if (!isVolume && e.getAction() == KeyEvent.ACTION_DOWN) {
+                dismissSplashOverlay();
+                return true;
+            }
+        }
         if (e != null && (e.getKeyCode() == KeyEvent.KEYCODE_ESCAPE || isKeyboardBack(e))) {
             if (e.getAction() == KeyEvent.ACTION_DOWN) {
                 onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
@@ -1101,7 +1217,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (mLayout != null) {
             mLayout.removeCallbacks(recheckGamepadRunnable);
             mLayout.removeCallbacks(perfOverlayRunnable);
+            mLayout.removeCallbacks(dismissSplashRunnable);
         }
+        splashOverlay = null;
         NativeBridge.setAudioSuspended(true);
         NativeBridge.unregisterActivity();
         if (iconRenderer != null) {

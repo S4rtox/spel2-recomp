@@ -278,6 +278,16 @@ public final class SettingsDialog {
             root.addView(launcherBtn, lp);
         }
 
+        TextView versionFooter = new TextView(activity);
+        versionFooter.setText("spel2-recomp v" + BuildConfig.VERSION_NAME
+                + (BuildConfig.SPEL2_DEBUG_DEFAULT ? " (debug)" : "")
+                + "\ngithub.com/S4rtox/spel2-recomp");
+        versionFooter.setTextSize(11.5f);
+        versionFooter.setTextColor(Color.parseColor("#8C95A6"));
+        versionFooter.setGravity(Gravity.CENTER);
+        versionFooter.setPadding(0, Math.round(14 * d), 0, Math.round(4 * d));
+        root.addView(versionFooter);
+
         dialog.show();
     }
 
