@@ -28,15 +28,18 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    def isTemplateOnly = (project.findProperty("spel2TemplateOnly") == "true")
+    def stageRoot = isTemplateOnly ? '../../build/portable/template_stage' : '../../build/android/apk_stage'
+
     sourceSets {
         main {
             java.srcDirs = [
                 'src/main/java',
                 '../../build/android/src/SDL/android-project/app/src/main/java'
             ]
-            jniLibs.srcDirs = ['../../build/android/apk_stage/jniLibs']
-            assets.srcDirs = ['../../build/android/apk_stage/assets']
-            res.srcDirs = ['src/main/res', '../../build/android/apk_stage/res']
+            jniLibs.srcDirs = ["${stageRoot}/jniLibs"]
+            assets.srcDirs = ["${stageRoot}/assets"]
+            res.srcDirs = ['src/main/res', "${stageRoot}/res"]
         }
     }
 
@@ -76,8 +79,11 @@ android {
 }
 
 dependencies {
-    def fmodJar = file('../../build/fmod_android/api/core/lib/fmod.jar')
-    if (fmodJar.exists()) {
-        implementation files(fmodJar)
+    def isTemplateOnly = (project.findProperty("spel2TemplateOnly") == "true")
+    if (!isTemplateOnly) {
+        def fmodJar = file('../../build/fmod_android/api/core/lib/fmod.jar')
+        if (fmodJar.exists()) {
+            implementation files(fmodJar)
+        }
     }
 }

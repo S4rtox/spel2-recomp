@@ -4,7 +4,16 @@
 
 #include "shaders/dxbc_cache.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
 #include <vkd3d_shader.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -22,7 +31,9 @@
 namespace {
 
 void PrintUsage(const char* argv0) {
-  std::fprintf(stderr, "Usage: %s --out <path> [--quiet] [--verbose]\n", argv0);
+  std::fprintf(stderr,
+               "Usage: %s --out <path> [--d3dcompiler <dll>] [--quiet] [--verbose]\n",
+               argv0);
 }
 
 uint32_t ReadU32(const uint8_t* p) {
@@ -445,8 +456,42 @@ bool PromoteConstIndexableTempsToIcb(std::vector<uint8_t>& blob) {
 
 }  // namespace
 
+#ifdef _WIN32
+struct MiniComBlob {
+  void** vtbl;
+};
+
+using FnD3DCompile = HRESULT(__stdcall*)(LPCVOID pSrcData, SIZE_T SrcDataSize,
+                                         LPCSTR pSourceName, const void* pDefines,
+                                         void* pInclude, LPCSTR pEntrypoint,
+                                         LPCSTR pTarget, UINT Flags1, UINT Flags2,
+                                         void** ppCode, void** ppErrorMsgs);
+
+static const void* BlobPtr(void* blob) {
+  if (!blob) return nullptr;
+  auto* vtbl = reinterpret_cast<MiniComBlob*>(blob)->vtbl;
+  using Fn = void*(__stdcall*)(void*);
+  return reinterpret_cast<Fn>(vtbl[3])(blob);
+}
+
+static size_t BlobSize(void* blob) {
+  if (!blob) return 0;
+  auto* vtbl = reinterpret_cast<MiniComBlob*>(blob)->vtbl;
+  using Fn = SIZE_T(__stdcall*)(void*);
+  return static_cast<size_t>(reinterpret_cast<Fn>(vtbl[4])(blob));
+}
+
+static void BlobRelease(void* blob) {
+  if (!blob) return;
+  auto* vtbl = reinterpret_cast<MiniComBlob*>(blob)->vtbl;
+  using Fn = ULONG(__stdcall*)(void*);
+  reinterpret_cast<Fn>(vtbl[2])(blob);
+}
+#endif
+
 int main(int argc, char** argv) {
   std::string out_path;
+  std::string d3dcompiler_path;
   bool quiet = false;
   bool verbose = false;
 
@@ -454,6 +499,8 @@ int main(int argc, char** argv) {
     const std::string arg = argv[i];
     if (arg == "--out" && i + 1 < argc) {
       out_path = argv[++i];
+    } else if (arg == "--d3dcompiler" && i + 1 < argc) {
+      d3dcompiler_path = argv[++i];
     } else if (arg == "--quiet") {
       quiet = true;
     } else if (arg == "--verbose") {
@@ -474,9 +521,31 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+#ifdef _WIN32
+  _setmode(_fileno(stdin), _O_BINARY);
+  HMODULE d3d_mod = nullptr;
+  if (!d3dcompiler_path.empty()) {
+    d3d_mod = LoadLibraryA(d3dcompiler_path.c_str());
+  }
+  if (!d3d_mod) {
+    d3d_mod = LoadLibraryA("d3dcompiler_47.dll");
+  }
+  if (!d3d_mod) {
+    std::fprintf(stderr,
+                 "[precompile_dxbc] ERROR: failed to load d3dcompiler_47.dll (err=%lu)\n",
+                 static_cast<unsigned long>(GetLastError()));
+    return 1;
+  }
+  auto d3d_compile = reinterpret_cast<FnD3DCompile>(GetProcAddress(d3d_mod, "D3DCompile"));
+  if (!d3d_compile) {
+    std::fprintf(stderr, "[precompile_dxbc] ERROR: D3DCompile export not found\n");
+    return 1;
+  }
+#else
   if (!verbose && !std::getenv("VKD3D_SHADER_DEBUG")) {
     setenv("VKD3D_SHADER_DEBUG", "none", 1);
   }
+#endif
 
   std::string hlsl((std::istreambuf_iterator<char>(std::cin)),
                    std::istreambuf_iterator<char>());
@@ -507,6 +576,38 @@ int main(int argc, char** argv) {
   size_t promoted = 0;
 
   for (const auto& [target, entry] : discovered) {
+    const uint64_t key = spel2::ComputeShaderCacheKey(source_hash, entry, target, {});
+    std::vector<uint8_t> blob;
+
+#ifdef _WIN32
+    void* code_blob = nullptr;
+    void* err_blob = nullptr;
+    constexpr UINT kD3DCompileOptLevel3 = (1u << 15);
+    const HRESULT hr = d3d_compile(hlsl.data(), hlsl.size(), "shader.hlsl",
+                                   nullptr, nullptr, entry.c_str(), target.c_str(),
+                                   kD3DCompileOptLevel3, 0, &code_blob, &err_blob);
+    if (FAILED(hr) || !code_blob) {
+      const char* msg = err_blob ? static_cast<const char*>(BlobPtr(err_blob)) : "(no diagnostics)";
+      std::fprintf(stderr, "[precompile_dxbc] FAILED (%s, %s): 0x%08lx\n%s\n",
+                   entry.c_str(), target.c_str(), static_cast<unsigned long>(hr), msg);
+      BlobRelease(err_blob);
+      BlobRelease(code_blob);
+      return 1;
+    }
+    if (verbose && err_blob && BlobSize(err_blob) > 0) {
+      std::fprintf(stderr, "[precompile_dxbc] %s (%s): %.*s\n",
+                   entry.c_str(), target.c_str(),
+                   static_cast<int>(BlobSize(err_blob)),
+                   static_cast<const char*>(BlobPtr(err_blob)));
+    }
+    const size_t sz = BlobSize(code_blob);
+    blob.resize(sz);
+    if (sz > 0) {
+      std::memcpy(blob.data(), BlobPtr(code_blob), sz);
+    }
+    BlobRelease(err_blob);
+    BlobRelease(code_blob);
+#else
     vkd3d_shader_hlsl_source_info hlsl_info{};
     hlsl_info.type = VKD3D_SHADER_STRUCTURE_TYPE_HLSL_SOURCE_INFO;
     hlsl_info.next = nullptr;
@@ -539,11 +640,13 @@ int main(int argc, char** argv) {
     }
     if (messages) vkd3d_shader_free_messages(messages);
 
-    const uint64_t key = spel2::ComputeShaderCacheKey(source_hash, entry, target, {});
-    std::vector<uint8_t> blob(out_code.size);
+    blob.resize(out_code.size);
     if (out_code.size > 0) {
       std::memcpy(blob.data(), out_code.code, out_code.size);
     }
+    vkd3d_shader_free_shader_code(&out_code);
+#endif
+
     if (PromoteConstIndexableTempsToIcb(blob)) {
       ++promoted;
       if (verbose) {
@@ -558,7 +661,6 @@ int main(int argc, char** argv) {
                    static_cast<unsigned long long>(key));
     }
     entries.emplace_back(key, std::move(blob));
-    vkd3d_shader_free_shader_code(&out_code);
   }
 
   if (!spel2::WriteDxbcCacheFile(out_path, source_hash, entries)) {

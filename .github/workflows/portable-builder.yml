@@ -1,0 +1,82 @@
+name: Portable Builders
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-linux-bundle:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository with SwARc submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Verify clean-room policy
+        run: python3 scripts/check_clean_room.py
+
+      - name: Build Docker images
+        run: ./scripts/dk build dev android
+
+      - name: Build clean-room Android deps & runtime objs
+        run: |
+          ./scripts/dk android bash -euo pipefail -c '
+            ./scripts/build_android_deps.sh
+            mkdir -p build/portable/runtime_build
+          '
+
+      - name: Package Linux portable builder & android_common.tar.gz
+        run: ./scripts/package_portable_linux.sh
+
+      - name: Upload android_common.tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-common
+          path: build/portable/android_common.tar.gz
+
+      - name: Upload Linux portable builder
+        uses: actions/upload-artifact@v4
+        with:
+          name: spel2-builder-linux-x64
+          path: build/portable/spel2-builder-linux-x64.tar.gz
+
+  build-win64-bundle:
+    runs-on: windows-2022
+    needs: build-linux-bundle
+    steps:
+      - name: Checkout repository with SwARc submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Download android_common.tar.gz
+        uses: actions/download-artifact@v4
+        with:
+          name: android-common
+          path: build/portable
+
+      - name: Install Android NDK r27 & build-tools 35.0.0
+        run: |
+          $sdk = $env:ANDROID_HOME
+          & "$sdk\cmdline-tools\latest\bin\sdkmanager.bat" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$sdk\ndk\27.2.12479018" >> $env:GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$sdk" >> $env:GITHUB_ENV
+
+      - name: Build standalone Windows host tools (recomp_lift & spel2_precompile_dxbc)
+        run: |
+          python scripts\prepare_swarc.py
+          cmake -S tools\portable_host -B build\portable\host_win64 -A x64
+          cmake --build build\portable\host_win64 --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package Windows portable builder zip
+        run: |
+          .\scripts\package_portable_win64.ps1 `
+            -AndroidCommonTar build\portable\android_common.tar.gz `
+            -HostBinDir build\portable\host_win64\Release `
+            -OutZip build\portable\spel2-builder-win64.zip
+
+      - name: Upload Windows portable builder
+        uses: actions/upload-artifact@v4
+        with:
+          name: spel2-builder-win64
+          path: build/portable/spel2-builder-win64.zip
