@@ -22,9 +22,9 @@ A clean-room, **Bring-Your-Own-Legal-Copy** static recompiler and native runtime
 | :---: | :---: |
 | ![Camp](images/Camp.jpg) | ![Gameplay](images/Gameplay.jpg) |
 
-| Death Screen |
-| :---: |
-| ![Death Screen](images/DeathScreen.jpg) |
+| Death Screen | Touch Layout Editor |
+| :---: | :---: |
+| ![Death Screen](images/DeathScreen.jpg) | ![Touch Layout Editor](images/Layout%20Editor.jpg) |
 
 ## Performance
 
