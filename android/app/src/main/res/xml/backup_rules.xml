@@ -2,4 +2,7 @@
 <full-backup-content>
     <exclude domain="file" path="game/" />
     <exclude domain="file" path="dxbc_cache.bin" />
+    <exclude domain="file" path="data/spel2/dxvk.conf" />
+    <exclude domain="file" path="data/spel2/app_process64.dxvk-cache" />
+    <exclude domain="file" path="data/spel2/crashes/" />
 </full-backup-content>

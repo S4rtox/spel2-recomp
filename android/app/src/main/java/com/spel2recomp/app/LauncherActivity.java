@@ -11,6 +11,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -20,8 +21,13 @@ import java.util.Arrays;
 
 public class LauncherActivity extends Activity {
     private static final String TAG = "spel2";
-    private static final int REQ_PICK_EXE = 1001;
+    public static final String EXTRA_OPEN_LAUNCHER = "open_launcher";
 
+    private static final int REQ_PICK_EXE = 1001;
+    private static final int REQ_EXPORT_SAVE = 1002;
+    private static final int REQ_IMPORT_SAVE = 1003;
+
+    private AppPrefs prefs;
     private TextView statusText;
     private Button importButton;
     private volatile boolean busy = false;
@@ -29,35 +35,40 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        prefs = new AppPrefs(this);
 
-        File internalExe = new File(new File(getFilesDir(), "game"), "Spel2.exe");
-        if (isValidExe(internalExe)) {
-            launchGame(internalExe);
+        boolean stayOpen = getIntent().getBooleanExtra(EXTRA_OPEN_LAUNCHER, false);
+        File exe = findInstalledExe();
+        if (exe != null && !stayOpen) {
+            launchGame(exe);
             return;
         }
 
-        File extDir = getExternalFilesDir(null);
-        if (extDir != null) {
-            File extExe = new File(extDir, "Spel2.exe");
-            if (isValidExe(extExe)) {
-                launchGame(extExe);
-                return;
-            }
-        }
+        buildUi(getExternalFilesDir(null), exe);
 
-        buildUi(extDir);
-
-        if (hasAsset("Spel2.exe")) {
+        if (exe == null && hasAsset("Spel2.exe")) {
+            File internalExe = new File(new File(getFilesDir(), "game"), "Spel2.exe");
             copyBundledAsset(internalExe);
         }
     }
 
-    private void buildUi(File extDir) {
+    private File findInstalledExe() {
+        File internalExe = new File(new File(getFilesDir(), "game"), "Spel2.exe");
+        if (isValidExe(internalExe)) return internalExe;
+        File extDir = getExternalFilesDir(null);
+        if (extDir != null) {
+            File extExe = new File(extDir, "Spel2.exe");
+            if (isValidExe(extExe)) return extExe;
+        }
+        return null;
+    }
+
+    private void buildUi(File extDir, final File existingExe) {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
         root.setBackgroundColor(Color.parseColor("#111318"));
-        int pad = (int) (32 * getResources().getDisplayMetrics().density);
+        int pad = (int) (28 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
@@ -72,31 +83,98 @@ public class LauncherActivity extends Activity {
                 : "/sdcard/Android/data/" + getPackageName() + "/files/Spel2.exe";
 
         statusText = new TextView(this);
-        statusText.setText(
-                "No Spel2.exe found.\n\n"
-                        + "Option 1: Push via ADB:\n"
-                        + "  adb push Spel2.exe \"" + pushPath + "\"\n\n"
-                        + "Option 2: Import Spel2.exe from device storage below.");
-        statusText.setTextSize(15f);
+        if (existingExe != null) {
+            statusText.setText("Game ready: " + existingExe.getName());
+        } else {
+            statusText.setText(
+                    "No Spel2.exe found.\n\n"
+                            + "Option 1: Push via ADB:\n"
+                            + "  adb push Spel2.exe \"" + pushPath + "\"\n\n"
+                            + "Option 2: Import Spel2.exe from device storage below.");
+        }
+        statusText.setTextSize(14f);
         statusText.setTextColor(Color.parseColor("#CFD6E4"));
+        statusText.setGravity(Gravity.CENTER);
         statusText.setPadding(0, pad / 2, 0, pad / 2);
         root.addView(statusText);
 
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        if (existingExe != null) {
+            Button playBtn = new Button(this);
+            playBtn.setText("Play");
+            playBtn.setOnClickListener(v -> launchGame(existingExe));
+            row.addView(playBtn);
+        }
+
+        Button settingsBtn = new Button(this);
+        settingsBtn.setText("Settings");
+        settingsBtn.setOnClickListener(v -> openSettings());
+        row.addView(settingsBtn);
+
         importButton = new Button(this);
-        importButton.setText("Import Spel2.exe");
-        importButton.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (busy) return;
-                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("*/*");
-                startActivityForResult(intent, REQ_PICK_EXE);
-            }
+        importButton.setText(existingExe != null ? "Replace Spel2.exe" : "Import Spel2.exe");
+        importButton.setOnClickListener(v -> {
+            if (busy) return;
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_PICK_EXE);
         });
-        root.addView(importButton);
+        row.addView(importButton);
+        root.addView(row);
+
+        LinearLayout saveRow = new LinearLayout(this);
+        saveRow.setOrientation(LinearLayout.HORIZONTAL);
+        saveRow.setGravity(Gravity.CENTER);
+        saveRow.setPadding(0, pad / 3, 0, 0);
+
+        Button exportSaveBtn = new Button(this);
+        exportSaveBtn.setText("Export Save");
+        exportSaveBtn.setEnabled(AppPrefs.resolveSaveFile(this).isFile());
+        exportSaveBtn.setOnClickListener(v -> launchSaveExport());
+        saveRow.addView(exportSaveBtn);
+
+        Button importSaveBtn = new Button(this);
+        importSaveBtn.setText("Import Save");
+        importSaveBtn.setOnClickListener(v -> launchSaveImport());
+        saveRow.addView(importSaveBtn);
+        root.addView(saveRow);
 
         setContentView(root);
+    }
+
+    private void openSettings() {
+        SettingsDialog.show(this, prefs, false, new SettingsDialog.Callbacks() {
+            @Override public void onSettingsChanged() {}
+            @Override public void onRequestEditLayout() {}
+            @Override public void onRequestResetLayout() {}
+            @Override public void onRequestExportSave() { launchSaveExport(); }
+            @Override public void onRequestImportSave() { launchSaveImport(); }
+            @Override public void onRequestOpenLauncher() {}
+        });
+    }
+
+    private void launchSaveExport() {
+        File save = AppPrefs.resolveSaveFile(this);
+        if (!save.isFile()) {
+            Toast.makeText(this, "No savegame.sav found to export", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/octet-stream");
+        intent.putExtra(Intent.EXTRA_TITLE, "savegame.sav");
+        startActivityForResult(intent, REQ_EXPORT_SAVE);
+    }
+
+    private void launchSaveImport() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        startActivityForResult(intent, REQ_IMPORT_SAVE);
     }
 
     private boolean isValidExe(File f) {
@@ -116,34 +194,23 @@ public class LauncherActivity extends Activity {
         busy = true;
         importButton.setEnabled(false);
         statusText.setText("Extracting bundled Spel2.exe...");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    File parent = dst.getParentFile();
-                    if (parent != null) parent.mkdirs();
-                    try (InputStream in = getAssets().open("Spel2.exe");
-                         OutputStream out = new FileOutputStream(dst)) {
-                        copyWithMzCheck(in, out);
-                    }
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            launchGame(dst);
-                        }
-                    });
-                } catch (final Exception e) {
-                    Log.e(TAG, "Failed to extract bundled Spel2.exe", e);
-                    dst.delete();
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            busy = false;
-                            importButton.setEnabled(true);
-                            statusText.setText("Extraction failed: " + e.getMessage());
-                        }
-                    });
+        new Thread(() -> {
+            try {
+                File parent = dst.getParentFile();
+                if (parent != null) parent.mkdirs();
+                try (InputStream in = getAssets().open("Spel2.exe");
+                     OutputStream out = new FileOutputStream(dst)) {
+                    copyWithMzCheck(in, out);
                 }
+                runOnUiThread(() -> launchGame(dst));
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to extract bundled Spel2.exe", e);
+                dst.delete();
+                runOnUiThread(() -> {
+                    busy = false;
+                    importButton.setEnabled(true);
+                    statusText.setText("Extraction failed: " + e.getMessage());
+                });
             }
         }, "spel2-extract").start();
     }
@@ -151,44 +218,42 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_EXE || resultCode != RESULT_OK || data == null) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         final Uri uri = data.getData();
-        if (uri == null) return;
+
+        if (requestCode == REQ_EXPORT_SAVE) {
+            GameActivity.exportSaveToUri(this, uri);
+            return;
+        }
+        if (requestCode == REQ_IMPORT_SAVE) {
+            GameActivity.importSaveFromUri(this, uri, false);
+            return;
+        }
+        if (requestCode != REQ_PICK_EXE) return;
 
         busy = true;
         importButton.setEnabled(false);
         statusText.setText("Importing Spel2.exe...");
 
         final File dst = new File(new File(getFilesDir(), "game"), "Spel2.exe");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    File parent = dst.getParentFile();
-                    if (parent != null) parent.mkdirs();
-                    try (InputStream in = getContentResolver().openInputStream(uri);
-                         OutputStream out = new FileOutputStream(dst)) {
-                        if (in == null) throw new IllegalStateException("Cannot open selected file");
-                        copyWithMzCheck(in, out);
-                    }
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            launchGame(dst);
-                        }
-                    });
-                } catch (final Exception e) {
-                    Log.e(TAG, "Failed to import Spel2.exe", e);
-                    dst.delete();
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            busy = false;
-                            importButton.setEnabled(true);
-                            statusText.setText("Import failed: " + e.getMessage());
-                        }
-                    });
+        new Thread(() -> {
+            try {
+                File parent = dst.getParentFile();
+                if (parent != null) parent.mkdirs();
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = new FileOutputStream(dst)) {
+                    if (in == null) throw new IllegalStateException("Cannot open selected file");
+                    copyWithMzCheck(in, out);
                 }
+                runOnUiThread(() -> launchGame(dst));
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to import Spel2.exe", e);
+                dst.delete();
+                runOnUiThread(() -> {
+                    busy = false;
+                    importButton.setEnabled(true);
+                    statusText.setText("Import failed: " + e.getMessage());
+                });
             }
         }, "spel2-import").start();
     }
