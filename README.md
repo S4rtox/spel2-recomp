@@ -20,7 +20,7 @@ A clean-room, **Bring-Your-Own-Copy** static recompiler and native runtime build
 > **Why high resolution & High Visual Effects are heavy on mobile:** *Spelunky 2* renders through a multi-pass D3D11 lighting, glow, bloom, and liquid pipeline. Raising **Visual Effects** from **Low** to **High** in heavy biomes (such as Volcana or Tide Pool) jumps the per-frame render-target count from `~11–16` passes (`5` clears) up to **`42` render-target switches (`9` clears)** per frame. At full native phone resolutions (e.g., `2756×1268`, ~3.5 MP), pixel fillrate and tile-memory bandwidth scale quadratically across all of those passes — even with AFBC, `ImmConstBuf` UBO promotion, flush batching, and automatic `DiscardView`. Because of this, **Low Visual Effects** (`<vfx>0</vfx>`) and **720p Native Aspect** are set as the Android first-launch defaults for smooth high-FPS play out of the box.
 
 > [!WARNING]
-> **Hardware Testing Disclaimer:** These benchmarks were measured **only on the hardware currently owned by the maintainer** (POCO X8 Pro, POCO F3, and an RTX 4070 Mobile Linux laptop). No other phones have been tested yet, so performance, thermals, and Vulkan driver behavior on other SoCs/GPUs may vary.
+> **Hardware Testing Disclaimer:** These benchmarks were measured **only on the hardware currently owned by me** (POCO X8 Pro, POCO F3, and an RTX 4070 Mobile Linux laptop). No other phones have been tested yet, so performance, thermals, and Vulkan driver behavior on other SoCs/GPUs may vary.
 
 Measured with the optimizations documented in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md):
 
@@ -225,7 +225,7 @@ All tracked files are scanned to enforce zero game bytes, lifted outputs, or pro
 
 ## AI Disclosure
 
-This project's clean-room builder scripts, HLE runtime, lifter and DXVK patches, Android overlay/settings UI, and documentation were developed with substantial assistance from AI coding agents, directed, profiled, debugged, and verified on real desktop Linux and Android hardware by the maintainer.
+This project's clean-room builder scripts, HLE runtime, lifter and DXVK patches, Android overlay/settings UI, and documentation were developed with substantial assistance from AI coding agents, directed, profiled, debugged, and verified on real desktop Linux and Android hardware by me.
 
 ## Legality & Clean-Room Policy
 
