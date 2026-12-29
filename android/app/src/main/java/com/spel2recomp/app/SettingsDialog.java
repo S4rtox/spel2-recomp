@@ -25,6 +25,8 @@ public final class SettingsDialog {
         void onSettingsChanged();
         void onRequestEditLayout();
         void onRequestResetLayout();
+        void onRequestImportSkin();
+        void onRequestClearSkin();
         void onRequestExportSave();
         void onRequestImportSave();
         void onRequestOpenLauncher();
@@ -89,6 +91,51 @@ public final class SettingsDialog {
         });
         root.addView(hapticsSwitch);
 
+        // Icon theme selector
+        boolean hasSprites = TouchIconRenderer.hasBundledSprites(activity);
+        boolean hasCustom = TouchIconRenderer.hasCustomSkin(activity);
+        addLabel(activity, root, "Icon Theme", d);
+        addRadioGroup(activity, root,
+                new String[]{
+                        hasSprites ? "Spelunky 2 Sprites" : "Spelunky 2 Sprites (not bundled)",
+                        "Temple Gold (Vector)",
+                        hasCustom ? "Custom / Modded Skin (detected)" : "Custom / Modded Skin"
+                },
+                new String[]{"sprites", "vector", "custom"},
+                prefs.getTouchTheme(),
+                val -> {
+                    prefs.setString(AppPrefs.KEY_TOUCH_THEME, val);
+                    prefs.save();
+                    if (cb != null) cb.onSettingsChanged();
+                });
+
+        // Joystick style selector
+        addLabel(activity, root, "Joystick Style", d);
+        addRadioGroup(activity, root,
+                new String[]{"Floating on Tap (Recommended)", "Fixed Position"},
+                new String[]{"floating", "fixed"},
+                prefs.getTouchStickMode(),
+                val -> {
+                    prefs.setString(AppPrefs.KEY_TOUCH_STICK_MODE, val);
+                    prefs.save();
+                    if (cb != null) cb.onSettingsChanged();
+                });
+
+        // Custom skin pack import / clear
+        TextView skinNote = addLabel(activity, root,
+                "Modded PNG skin folder: /Android/data/" + activity.getPackageName()
+                        + "/files/touch_skin/ (or import below)", d);
+        skinNote.setTextSize(11.5f);
+        skinNote.setTextColor(Color.parseColor("#9DA8BD"));
+
+        LinearLayout skinRow = makeButtonRow(activity, d);
+        Button importSkinBtn = makeButton(activity, "Import Skin Folder");
+        Button clearSkinBtn = makeButton(activity, "Clear Skin");
+        clearSkinBtn.setEnabled(hasCustom);
+        skinRow.addView(importSkinBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        skinRow.addView(clearSkinBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(skinRow);
+
         // --- Controller ---
         addSectionHeader(activity, root, "Controller", d);
         final TextView dzLabel = addLabel(activity, root,
@@ -152,6 +199,15 @@ public final class SettingsDialog {
                 .setPositiveButton("Close", null)
                 .create();
 
+        importSkinBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            if (cb != null) cb.onRequestImportSkin();
+        });
+        clearSkinBtn.setOnClickListener(v -> {
+            if (cb != null) cb.onRequestClearSkin();
+            clearSkinBtn.setEnabled(TouchIconRenderer.hasCustomSkin(activity));
+        });
+
         if (inGame) {
             LinearLayout layoutRow = makeButtonRow(activity, d);
             Button editBtn = makeButton(activity, "Edit Touch Layout");
@@ -166,8 +222,8 @@ public final class SettingsDialog {
             });
             layoutRow.addView(editBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             layoutRow.addView(resetBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            // Insert right after the haptics switch (before Controller section)
-            int insertIdx = root.indexOfChild(hapticsSwitch) + 1;
+            // Insert right after the custom skin row (before Controller section)
+            int insertIdx = root.indexOfChild(skinRow) + 1;
             root.addView(layoutRow, insertIdx);
         }
 

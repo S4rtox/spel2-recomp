@@ -26,6 +26,7 @@ public class LauncherActivity extends Activity {
     private static final int REQ_PICK_EXE = 1001;
     private static final int REQ_EXPORT_SAVE = 1002;
     private static final int REQ_IMPORT_SAVE = 1003;
+    private static final int REQ_IMPORT_SKIN_DIR = 1004;
 
     private AppPrefs prefs;
     private TextView statusText;
@@ -151,10 +152,17 @@ public class LauncherActivity extends Activity {
             @Override public void onSettingsChanged() {}
             @Override public void onRequestEditLayout() {}
             @Override public void onRequestResetLayout() {}
+            @Override public void onRequestImportSkin() { launchSkinImport(); }
+            @Override public void onRequestClearSkin() { GameActivity.clearInternalSkin(LauncherActivity.this); }
             @Override public void onRequestExportSave() { launchSaveExport(); }
             @Override public void onRequestImportSave() { launchSaveImport(); }
             @Override public void onRequestOpenLauncher() {}
         });
+    }
+
+    private void launchSkinImport() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        startActivityForResult(intent, REQ_IMPORT_SKIN_DIR);
     }
 
     private void launchSaveExport() {
@@ -227,6 +235,14 @@ public class LauncherActivity extends Activity {
         }
         if (requestCode == REQ_IMPORT_SAVE) {
             GameActivity.importSaveFromUri(this, uri, false);
+            return;
+        }
+        if (requestCode == REQ_IMPORT_SKIN_DIR) {
+            int n = GameActivity.importSkinFromTreeUri(this, uri);
+            if (n > 0) {
+                prefs.setString(AppPrefs.KEY_TOUCH_THEME, "custom");
+                prefs.save();
+            }
             return;
         }
         if (requestCode != REQ_PICK_EXE) return;

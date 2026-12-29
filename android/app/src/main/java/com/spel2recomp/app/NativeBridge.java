@@ -13,6 +13,20 @@ public final class NativeBridge {
     public static native void nativeSetTouchEnabled(boolean enabled);
     public static native void nativeSetTouchState(int buttons, int lx, int ly, int lt, int rt);
     public static native boolean nativeHasPhysicalGamepad();
+    public static native void nativeRegisterActivity(Object activity);
+    public static native void nativeUnregisterActivity();
+
+    public static void registerActivity(Object activity) {
+        try {
+            nativeRegisterActivity(activity);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
+    public static void unregisterActivity() {
+        try {
+            nativeUnregisterActivity();
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
 
     public static void setVsyncMode(String mode) {
         int val = -1;

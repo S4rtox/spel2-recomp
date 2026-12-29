@@ -23,6 +23,9 @@ public final class AppPrefs {
     public static final String KEY_TOUCH_OPACITY = "touch_opacity";     // 15..100
     public static final String KEY_TOUCH_SCALE = "touch_scale";         // 60..150
     public static final String KEY_TOUCH_HAPTICS = "touch_haptics";     // true | false
+    public static final String KEY_TOUCH_THEME = "touch_theme";         // sprites | vector | custom
+    public static final String KEY_TOUCH_STICK_MODE = "touch_stick_mode"; // floating | fixed
+    public static final String KEY_TOUCH_LAYOUT_V2 = "touch_layout_v2"; // serialized TouchLayout
     public static final String KEY_DEADZONE_PCT = "deadzone_pct";       // 0..50
     public static final String KEY_VSYNC_MODE = "vsync_mode";           // auto | on | off
     public static final String KEY_SAFE_AREA_MODE = "safe_area_mode";   // full | safe
@@ -137,7 +140,7 @@ public final class AppPrefs {
     }
 
     public int getTouchOpacity() {
-        return getInt(KEY_TOUCH_OPACITY, 55, 15, 100);
+        return getInt(KEY_TOUCH_OPACITY, 75, 15, 100);
     }
 
     public int getTouchScale() {
@@ -146,6 +149,22 @@ public final class AppPrefs {
 
     public boolean getTouchHaptics() {
         return getBoolean(KEY_TOUCH_HAPTICS, true);
+    }
+
+    public String getTouchTheme() {
+        return getString(KEY_TOUCH_THEME, "sprites");
+    }
+
+    public String getTouchStickMode() {
+        return getString(KEY_TOUCH_STICK_MODE, "floating");
+    }
+
+    public String getTouchLayoutRaw() {
+        return getString(KEY_TOUCH_LAYOUT_V2, "");
+    }
+
+    public void setTouchLayoutRaw(String raw) {
+        setString(KEY_TOUCH_LAYOUT_V2, raw != null ? raw : "");
     }
 
     public int getDeadzonePercent() {
@@ -165,6 +184,7 @@ public final class AppPrefs {
     }
 
     public synchronized void resetTouchLayout() {
+        props.remove(KEY_TOUCH_LAYOUT_V2);
         props.remove(KEY_POS_DPAD_X);
         props.remove(KEY_POS_DPAD_Y);
         props.remove(KEY_POS_ABXY_X);
@@ -176,6 +196,15 @@ public final class AppPrefs {
         props.remove(KEY_POS_MENU_X);
         props.remove(KEY_POS_MENU_Y);
         save();
+    }
+
+    public static File getInternalSkinDir(Context ctx) {
+        return new File(ctx.getFilesDir(), "touch_skin");
+    }
+
+    public static File getExternalSkinDir(Context ctx) {
+        File ext = ctx.getExternalFilesDir(null);
+        return ext != null ? new File(ext, "touch_skin") : null;
     }
 
     /**

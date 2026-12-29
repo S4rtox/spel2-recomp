@@ -1,13 +1,16 @@
 package com.spel2recomp.app;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Process;
+import android.provider.DocumentsContract;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
@@ -19,9 +22,14 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.spel2recomp.app.TouchLayout.ControlType;
+import com.spel2recomp.app.TouchLayout.TouchControl;
 
 import org.libsdl.app.SDLActivity;
 
@@ -33,6 +41,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Runs the lifted game inside an isolated ":game" process so static state
@@ -45,13 +54,43 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     private static final int REQ_EXPORT_SAVE = 2001;
     private static final int REQ_IMPORT_SAVE = 2002;
+    private static final int REQ_IMPORT_SKIN_DIR = 2003;
+
+    private static final String[] NON_GAMEPAD_NAME_TOKENS = {
+            "fingerprint", "fpc", "goodix", "uinput", "touchscreen", "fts_ts",
+            "xiaomi_touch", "mtk-tpd", "mtk-kpd", "gpio", "pwrkey", "sensor",
+            "accelerometer", "gyroscope", "earpiece", "headset", "hdmi", "avr", "virtual"
+    };
+
+    private static final int[] GAMEPAD_PROBE_KEYS = {
+            KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_B,
+            KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_Y,
+            KeyEvent.KEYCODE_BUTTON_L1,
+            KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_BUTTON_START,
+            KeyEvent.KEYCODE_BUTTON_1,
+            KeyEvent.KEYCODE_BUTTON_2
+    };
 
     private String dxbcCachePath = "";
     private boolean fmodInitialized = false;
     private AppPrefs prefs;
+    private TouchIconRenderer iconRenderer;
     private TouchOverlayView touchOverlay;
-    private TextView settingsButton;
+    private ImageView settingsButton;
+    private LinearLayout editorToolbar;
+    private TextView editorSelLabel;
+    private TextView editorToggleBtn;
+    private TextView editorDupBtn;
+    private TextView editorDelBtn;
     private InputManager inputManager;
+    private volatile boolean nativeGamepadConnected = false;
+    private boolean loggedGamepadState = false;
+    private boolean lastAndroidGamepadState = false;
+    private boolean lastNativeGamepadState = false;
+    private final Runnable recheckGamepadRunnable = this::updateTouchOverlayVisibility;
 
     @Override
     protected String[] getLibraries() {
@@ -93,6 +132,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         applyImmersiveMode();
         initFmod();
         syncNativeSettings();
+        NativeBridge.registerActivity(this);
         attachOverlayAndMenuButton();
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
         updateTouchOverlayVisibility();
@@ -111,6 +151,9 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     @Override
     protected void onPause() {
+        if (mLayout != null) {
+            mLayout.removeCallbacks(recheckGamepadRunnable);
+        }
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(this);
         }
@@ -120,19 +163,38 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         super.onPause();
     }
 
+    /**
+     * Called via JNI (from SDL3 RefreshPadsLocked) whenever physical gamepad presence flips.
+     */
+    public void onNativeGamepadStateChanged(final boolean connected) {
+        nativeGamepadConnected = connected;
+        runOnUiThread(() -> {
+            nativeGamepadConnected = connected;
+            updateTouchOverlayVisibility();
+        });
+    }
+
     @Override
     public void onInputDeviceAdded(int deviceId) {
-        updateTouchOverlayVisibility();
+        scheduleGamepadRecheck();
     }
 
     @Override
     public void onInputDeviceRemoved(int deviceId) {
-        updateTouchOverlayVisibility();
+        scheduleGamepadRecheck();
     }
 
     @Override
     public void onInputDeviceChanged(int deviceId) {
+        scheduleGamepadRecheck();
+    }
+
+    private void scheduleGamepadRecheck() {
         updateTouchOverlayVisibility();
+        if (mLayout != null) {
+            mLayout.removeCallbacks(recheckGamepadRunnable);
+            mLayout.postDelayed(recheckGamepadRunnable, 650L);
+        }
     }
 
     private void syncNativeSettings() {
@@ -145,27 +207,29 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (mLayout == null) return;
         final float d = getResources().getDisplayMetrics().density;
 
-        touchOverlay = new TouchOverlayView(this, prefs);
-        touchOverlay.setEditListener(() -> {
-            if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
-            updateTouchOverlayVisibility();
+        iconRenderer = new TouchIconRenderer(this);
+        touchOverlay = new TouchOverlayView(this, prefs, iconRenderer);
+        touchOverlay.setEditListener(new TouchOverlayView.EditListener() {
+            @Override
+            public void onEditFinished() {
+                exitEditModeUi();
+            }
+
+            @Override
+            public void onSelectionChanged(TouchControl selected) {
+                refreshEditorToolbar(selected);
+            }
         });
         RelativeLayout.LayoutParams overlayLp = new RelativeLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         mLayout.addView(touchOverlay, overlayLp);
 
-        // Subtle translucent gear button in top-right corner
-        settingsButton = new TextView(this);
-        settingsButton.setText("\u2699");
-        settingsButton.setTextSize(18f);
-        settingsButton.setTextColor(Color.argb(190, 255, 255, 255));
-        settingsButton.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.argb(95, 18, 22, 30));
-        bg.setStroke(Math.max(1, Math.round(1.2f * d)), Color.argb(120, 235, 240, 250));
-        settingsButton.setBackground(bg);
-        int sz = Math.round(36 * d);
+        // Thematic carved-stone & brushed-gold settings medallion in top-right corner
+        int sz = Math.round(44 * d);
+        settingsButton = new ImageView(this);
+        settingsButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        settingsButton.setImageBitmap(iconRenderer.renderSettingsMedallion(sz));
+        settingsButton.setAlpha(0.84f);
         RelativeLayout.LayoutParams btnLp = new RelativeLayout.LayoutParams(sz, sz);
         btnLp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
         btnLp.addRule(RelativeLayout.ALIGN_PARENT_RIGHT);
@@ -173,6 +237,168 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         btnLp.rightMargin = Math.round(10 * d);
         settingsButton.setOnClickListener(v -> openSettingsDialog());
         mLayout.addView(settingsButton, btnLp);
+
+        // Compact native editor toolbar (View.GONE during gameplay)
+        editorToolbar = buildEditorToolbar(d);
+        editorToolbar.setVisibility(View.GONE);
+        RelativeLayout.LayoutParams barLp = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.addRule(RelativeLayout.ALIGN_PARENT_TOP);
+        barLp.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        barLp.topMargin = Math.round(10 * d);
+        mLayout.addView(editorToolbar, barLp);
+    }
+
+    private void refreshSettingsMedallion() {
+        if (settingsButton == null || iconRenderer == null) return;
+        int sz = settingsButton.getLayoutParams() != null
+                ? settingsButton.getLayoutParams().width
+                : Math.round(44 * getResources().getDisplayMetrics().density);
+        settingsButton.setImageBitmap(iconRenderer.renderSettingsMedallion(Math.max(48, sz)));
+    }
+
+    private LinearLayout buildEditorToolbar(final float d) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        int hPad = Math.round(8 * d);
+        int vPad = Math.round(5 * d);
+        bar.setPadding(hPad, vPad, hPad, vPad);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(14 * d);
+        bg.setColor(Color.argb(232, 24, 19, 14));
+        bg.setStroke(Math.max(1, Math.round(1.5f * d)), Color.rgb(218, 174, 82));
+        bar.setBackground(bg);
+
+        editorSelLabel = makeToolbarText(d, "Jump 118%", Color.rgb(248, 224, 158));
+        editorSelLabel.setPadding(Math.round(6 * d), 0, Math.round(8 * d), 0);
+        bar.addView(editorSelLabel);
+
+        bar.addView(makeToolbarBtn(d, "\u2212", false, v -> {
+            if (touchOverlay != null) touchOverlay.adjustSelectedSize(-0.08f);
+        }));
+        bar.addView(makeToolbarBtn(d, "+", false, v -> {
+            if (touchOverlay != null) touchOverlay.adjustSelectedSize(0.08f);
+        }));
+
+        editorDupBtn = makeToolbarBtn(d, "Dup", false, v -> {
+            if (touchOverlay != null) touchOverlay.duplicateSelected();
+        });
+        bar.addView(editorDupBtn);
+
+        bar.addView(makeToolbarBtn(d, "+ Add", false, v -> showAddControlDialog()));
+
+        editorToggleBtn = makeToolbarBtn(d, "Toggle", false, v -> {
+            if (touchOverlay != null) touchOverlay.toggleSelectedLatchMode();
+        });
+        bar.addView(editorToggleBtn);
+
+        editorDelBtn = makeToolbarBtn(d, "Del", false, v -> {
+            if (touchOverlay != null) touchOverlay.deleteSelected();
+        });
+        bar.addView(editorDelBtn);
+
+        bar.addView(makeToolbarBtn(d, "Reset", false, v -> {
+            if (touchOverlay != null) touchOverlay.resetLayout();
+        }));
+
+        bar.addView(makeToolbarBtn(d, "Done", true, v -> {
+            if (touchOverlay != null) touchOverlay.setEditMode(false);
+            exitEditModeUi();
+        }));
+        return bar;
+    }
+
+    private TextView makeToolbarText(float d, String text, int color) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12f);
+        tv.setTextColor(color);
+        return tv;
+    }
+
+    private TextView makeToolbarBtn(float d, String label, boolean primary, View.OnClickListener onClick) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextSize(12f);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextColor(primary ? Color.rgb(24, 18, 10) : Color.rgb(248, 232, 196));
+        int hp = Math.round(9 * d);
+        int vp = Math.round(6 * d);
+        tv.setPadding(hp, vp, hp, vp);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(8 * d);
+        bg.setColor(primary ? Color.rgb(232, 184, 72) : Color.rgb(48, 38, 28));
+        bg.setStroke(Math.max(1, Math.round(1f * d)),
+                primary ? Color.rgb(255, 226, 140) : Color.rgb(168, 132, 62));
+        tv.setBackground(bg);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = Math.round(4 * d);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(onClick);
+        return tv;
+    }
+
+    private void refreshEditorToolbar(TouchControl sel) {
+        if (editorToolbar == null) return;
+        final float d = getResources().getDisplayMetrics().density;
+        if (sel == null) {
+            editorSelLabel.setText("Tap a control");
+            editorDupBtn.setEnabled(false);
+            editorToggleBtn.setEnabled(false);
+            editorDelBtn.setEnabled(false);
+            return;
+        }
+        int pct = Math.round(sel.sizeScale * 100f);
+        editorSelLabel.setText(sel.type.displayName + " " + pct + "%");
+        boolean isStick = (sel.type == ControlType.STICK);
+        editorDupBtn.setEnabled(!isStick);
+        editorDupBtn.setAlpha(isStick ? 0.4f : 1.0f);
+        editorToggleBtn.setEnabled(!isStick);
+        editorToggleBtn.setAlpha(isStick ? 0.4f : 1.0f);
+        editorDelBtn.setEnabled(!isStick);
+        editorDelBtn.setAlpha(isStick ? 0.4f : 1.0f);
+
+        GradientDrawable tBg = new GradientDrawable();
+        tBg.setCornerRadius(8 * d);
+        if (!isStick && sel.toggleMode) {
+            tBg.setColor(Color.rgb(52, 136, 92));
+            tBg.setStroke(Math.max(1, Math.round(1.2f * d)), Color.rgb(138, 238, 184));
+        } else {
+            tBg.setColor(Color.rgb(48, 38, 28));
+            tBg.setStroke(Math.max(1, Math.round(1f * d)), Color.rgb(168, 132, 62));
+        }
+        editorToggleBtn.setBackground(tBg);
+    }
+
+    private void showAddControlDialog() {
+        final List<ControlType> addable = new ArrayList<>();
+        for (ControlType t : ControlType.values()) {
+            if (t != ControlType.STICK) addable.add(t);
+        }
+        String[] labels = new String[addable.size()];
+        for (int i = 0; i < addable.size(); i++) {
+            labels[i] = addable.get(i).displayName;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Add Touch Button")
+                .setItems(labels, (dlg, which) -> {
+                    if (touchOverlay != null && which >= 0 && which < addable.size()) {
+                        touchOverlay.addControl(addable.get(which));
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void exitEditModeUi() {
+        if (editorToolbar != null) editorToolbar.setVisibility(View.GONE);
+        if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
+        updateTouchOverlayVisibility();
     }
 
     private void openSettingsDialog() {
@@ -182,6 +408,7 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             public void onSettingsChanged() {
                 applySafeAreaMode();
                 if (touchOverlay != null) touchOverlay.reloadPrefs();
+                refreshSettingsMedallion();
                 updateTouchOverlayVisibility();
             }
 
@@ -193,12 +420,29 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
                 touchOverlay.setEditMode(true);
                 NativeBridge.setTouchEnabled(false);
                 if (settingsButton != null) settingsButton.setVisibility(View.GONE);
+                if (editorToolbar != null) {
+                    editorToolbar.setVisibility(View.VISIBLE);
+                    refreshEditorToolbar(touchOverlay.getSelectedControl());
+                }
             }
 
             @Override
             public void onRequestResetLayout() {
                 if (touchOverlay != null) touchOverlay.resetLayout();
                 Toast.makeText(GameActivity.this, "Touch layout reset", Toast.LENGTH_SHORT).show();
+            }
+
+            @Override
+            public void onRequestImportSkin() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                startActivityForResult(intent, REQ_IMPORT_SKIN_DIR);
+            }
+
+            @Override
+            public void onRequestClearSkin() {
+                clearInternalSkin(GameActivity.this);
+                if (touchOverlay != null) touchOverlay.reloadPrefs();
+                refreshSettingsMedallion();
             }
 
             @Override
@@ -222,18 +466,55 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         });
     }
 
-    private boolean isPhysicalGamepadConnected() {
-        int[] ids = InputDevice.getDeviceIds();
-        for (int id : ids) {
-            InputDevice dev = InputDevice.getDevice(id);
-            if (dev == null || dev.isVirtual()) continue;
-            int src = dev.getSources();
-            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+    private boolean isRealAndroidGamepad(InputDevice dev) {
+        if (dev == null || dev.isVirtual() || dev.getId() < 0) return false;
+        String name = dev.getName();
+        String lower = (name != null) ? name.toLowerCase(Locale.US) : "";
+        for (String tok : NON_GAMEPAD_NAME_TOKENS) {
+            if (lower.contains(tok)) return false;
+        }
+        int src = dev.getSources();
+        boolean hasTouch = (src & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN;
+        boolean hasGamepad = (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+        boolean hasJoystick = (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
+        if (hasTouch && !hasGamepad) return false;
+        if (!hasGamepad && !hasJoystick) return false;
+
+        boolean[] keys = dev.hasKeys(GAMEPAD_PROBE_KEYS);
+        int keyCount = 0;
+        for (boolean present : keys) {
+            if (present && ++keyCount >= 2) {
                 return true;
             }
         }
-        return NativeBridge.hasPhysicalGamepad();
+        return false;
+    }
+
+    private boolean hasRealAndroidGamepad(StringBuilder foundName) {
+        int[] ids = InputDevice.getDeviceIds();
+        for (int id : ids) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (isRealAndroidGamepad(dev)) {
+                if (foundName != null) foundName.append(dev.getName());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isPhysicalGamepadConnected() {
+        StringBuilder name = new StringBuilder();
+        boolean androidPad = hasRealAndroidGamepad(name);
+        boolean sdlPad = nativeGamepadConnected || NativeBridge.hasPhysicalGamepad();
+        if (!loggedGamepadState || androidPad != lastAndroidGamepadState || sdlPad != lastNativeGamepadState) {
+            loggedGamepadState = true;
+            lastAndroidGamepadState = androidPad;
+            lastNativeGamepadState = sdlPad;
+            Log.i(TAG, "[input] gamepad auto-detect: android=" + androidPad
+                    + (name.length() > 0 ? " (" + name + ")" : "")
+                    + " sdl=" + sdlPad);
+        }
+        return androidPad || sdlPad;
     }
 
     private void updateTouchOverlayVisibility() {
@@ -310,7 +591,112 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
             exportSaveToUri(this, uri);
         } else if (requestCode == REQ_IMPORT_SAVE) {
             importSaveFromUri(this, uri, true);
+        } else if (requestCode == REQ_IMPORT_SKIN_DIR) {
+            int n = importSkinFromTreeUri(this, uri);
+            if (n > 0) {
+                prefs.setString(AppPrefs.KEY_TOUCH_THEME, "custom");
+                prefs.save();
+                if (touchOverlay != null) touchOverlay.reloadPrefs();
+                refreshSettingsMedallion();
+            }
         }
+    }
+
+    static int importSkinFromTreeUri(Context ctx, Uri treeUri) {
+        File dstDir = AppPrefs.getInternalSkinDir(ctx);
+        dstDir.mkdirs();
+        String treeDocId;
+        try {
+            treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        } catch (Exception e) {
+            Log.e(TAG, "Invalid skin folder URI", e);
+            Toast.makeText(ctx, "Invalid skin folder selected", Toast.LENGTH_LONG).show();
+            return 0;
+        }
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
+        String[] proj = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_SIZE
+        };
+        int imported = 0;
+        final long maxBytes = 4L * 1024L * 1024L;
+        try (Cursor cursor = ctx.getContentResolver().query(childrenUri, proj, null, null, null)) {
+            if (cursor == null) {
+                Toast.makeText(ctx, "Could not read selected folder", Toast.LENGTH_LONG).show();
+                return 0;
+            }
+            byte[] buf = new byte[16 * 1024];
+            while (cursor.moveToNext()) {
+                String docId = cursor.getString(0);
+                String name = cursor.getString(1);
+                long size = cursor.getLong(2);
+                if (name == null || !name.toLowerCase(Locale.US).endsWith(".png")) continue;
+                if (size > maxBytes) continue;
+                String safeName = new File(name).getName();
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                File outFile = new File(dstDir, safeName);
+                try (InputStream in = ctx.getContentResolver().openInputStream(docUri);
+                     OutputStream out = new FileOutputStream(outFile)) {
+                    if (in == null) continue;
+                    long total = 0;
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        total += n;
+                        if (total > maxBytes) {
+                            throw new IllegalStateException("PNG exceeds 4 MiB limit");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    imported++;
+                } catch (Exception e) {
+                    outFile.delete();
+                    Log.w(TAG, "Skipped skin file " + name + ": " + e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Skin import failed", e);
+            Toast.makeText(ctx, "Skin import failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return 0;
+        }
+        if (imported > 0) {
+            Toast.makeText(ctx, "Imported " + imported + " skin PNG(s)", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(ctx, "No .png files found in selected folder", Toast.LENGTH_LONG).show();
+        }
+        return imported;
+    }
+
+    static void clearInternalSkin(Context ctx) {
+        File dir = AppPrefs.getInternalSkinDir(ctx);
+        int removed = 0;
+        if (dir.isDirectory()) {
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".png") && f.delete()) {
+                        removed++;
+                    }
+                }
+            }
+        }
+        File extDir = AppPrefs.getExternalSkinDir(ctx);
+        boolean extHasPng = false;
+        if (extDir != null && extDir.isDirectory()) {
+            File[] files = extDir.listFiles();
+            if (files != null) {
+                for (File f : files) {
+                    if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".png")) {
+                        extHasPng = true;
+                        break;
+                    }
+                }
+            }
+        }
+        String msg = extHasPng
+                ? ("Cleared " + removed + " imported PNG(s). External touch_skin/ files remain.")
+                : ("Cleared " + removed + " custom skin PNG(s).");
+        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show();
     }
 
     static void exportSaveToUri(Context ctx, Uri uri) {
@@ -491,12 +877,17 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         if (e != null && e.getKeyCode() == KeyEvent.KEYCODE_BACK && e.getAction() == KeyEvent.ACTION_UP) {
             if (touchOverlay != null && touchOverlay.isEditMode()) {
                 touchOverlay.setEditMode(false);
-                if (settingsButton != null) settingsButton.setVisibility(View.VISIBLE);
-                updateTouchOverlayVisibility();
+                exitEditModeUi();
                 return true;
             }
             openSettingsDialog();
             return true;
+        }
+        if (e != null && KeyEvent.isGamepadButton(e.getKeyCode())
+                && isRealAndroidGamepad(e.getDevice())
+                && touchOverlay != null && touchOverlay.getVisibility() == View.VISIBLE
+                && prefs != null && "auto".equalsIgnoreCase(prefs.getTouchMode())) {
+            updateTouchOverlayVisibility();
         }
         return super.dispatchKeyEvent(e);
     }
@@ -569,6 +960,13 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
 
     @Override
     protected void onDestroy() {
+        if (mLayout != null) {
+            mLayout.removeCallbacks(recheckGamepadRunnable);
+        }
+        NativeBridge.unregisterActivity();
+        if (iconRenderer != null) {
+            iconRenderer.release();
+        }
         closeFmod();
         super.onDestroy();
         if (isFinishing()) {

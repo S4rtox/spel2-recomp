@@ -254,6 +254,21 @@ extern "C" bool spel2_has_physical_gamepad() {
   return g_has_physical_pad.load(std::memory_order_relaxed);
 }
 
+#ifdef __ANDROID__
+extern "C" void spel2_android_on_gamepad_changed(bool connected);
+#endif
+
+void NotifyPhysicalGamepadLocked(bool any_pad) {
+  const bool prev_pad = g_has_physical_pad.exchange(any_pad, std::memory_order_relaxed);
+#ifdef __ANDROID__
+  if (any_pad != prev_pad) {
+    spel2_android_on_gamepad_changed(any_pad);
+  }
+#else
+  (void)prev_pad;
+#endif
+}
+
 uint32_t MaxPadSlots() {
   static const uint32_t n = [] {
     const char* e = std::getenv("SPEL2_SINGLE_PAD");
@@ -287,12 +302,12 @@ void RefreshPadsLocked() {
       break;
     }
   }
-  g_has_physical_pad.store(any_pad, std::memory_order_relaxed);
 
   const auto now = std::chrono::steady_clock::now();
   static std::chrono::steady_clock::time_point last_scan{};
   static bool scanned_once = false;
   if (scanned_once && (now - last_scan) < std::chrono::milliseconds(500)) {
+    NotifyPhysicalGamepadLocked(any_pad);
     return;
   }
   last_scan = now;
@@ -317,8 +332,8 @@ void RefreshPadsLocked() {
       break;
     }
   }
-  g_has_physical_pad.store(any_pad, std::memory_order_relaxed);
   SDL_free(ids);
+  NotifyPhysicalGamepadLocked(any_pad);
 }
 
 int16_t ReadStick(SDL_Gamepad* gp, SDL_GamepadAxis axis, bool flip) {

@@ -171,6 +171,7 @@ SPELUNKY2_DIR="$GAME_DIR" ./scripts/dk dev bash -euo pipefail -c '
   cmake --build build/dev --target recomp_lift spel2_precompile_dxbc -j "$(nproc)"
   ./scripts/lift.sh
   python3 scripts/precompile_shaders.py --exe /input/spelunky2/Spel2.exe --tool build/dev/spel2_precompile_dxbc --out build/shaders/dxbc_cache.bin
+  python3 scripts/extract_touch_icons.py --exe /input/spelunky2/Spel2.exe --out build/android/touch_icons
 '
 
 echo "=== [4/5] Cross-compile arm64-v8a & assemble APK (android container) ==="
