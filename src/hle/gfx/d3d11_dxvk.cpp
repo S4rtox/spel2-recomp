@@ -505,8 +505,10 @@ extern "C" void spel2_android_set_surface_active(bool active) {
   if (!active) {
     g_android_surface_active.store(false, std::memory_order_release);
   } else {
-    g_android_surface_gen.fetch_add(1, std::memory_order_acq_rel);
-    g_android_surface_active.store(true, std::memory_order_release);
+    const bool was_active = g_android_surface_active.exchange(true, std::memory_order_acq_rel);
+    if (!was_active) {
+      g_android_surface_gen.fetch_add(1, std::memory_order_acq_rel);
+    }
   }
 }
 #endif

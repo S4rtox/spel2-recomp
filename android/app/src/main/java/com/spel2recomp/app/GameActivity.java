@@ -126,7 +126,6 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         @Override
         public void surfaceCreated(SurfaceHolder holder) {
             super.surfaceCreated(holder);
-            NativeBridge.setSurfaceActive(true);
         }
 
         @Override
@@ -199,8 +198,15 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        applyImmersiveMode();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        applyImmersiveMode();
         activityResumed = true;
         NativeBridge.setAudioSuspended(false);
         if (prefs != null) prefs.reload();

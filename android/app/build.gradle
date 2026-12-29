@@ -36,6 +36,7 @@ android {
             ]
             jniLibs.srcDirs = ['../../build/android/apk_stage/jniLibs']
             assets.srcDirs = ['../../build/android/apk_stage/assets']
+            res.srcDirs = ['src/main/res', '../../build/android/apk_stage/res']
         }
     }
 

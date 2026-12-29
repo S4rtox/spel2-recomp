@@ -11,6 +11,8 @@
 
     <application
         android:label="Spelunky 2 (Recomp)"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:isGame="true"
         android:appCategory="game"
         android:hasCode="true"
@@ -22,6 +24,7 @@
         <activity
             android:name=".LauncherActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:alwaysRetainTaskState="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode">
@@ -37,7 +40,7 @@
             android:exported="false"
             android:alwaysRetainTaskState="true"
             android:screenOrientation="sensorLandscape"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:hardwareAccelerated="true"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|density|screenSize|smallestScreenSize|layoutDirection|colorMode" />
     </application>

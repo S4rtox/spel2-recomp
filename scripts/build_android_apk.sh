@@ -75,6 +75,16 @@ if [[ -d "$TOUCH_ICONS_DIR" ]] && compgen -G "$TOUCH_ICONS_DIR/*.png" >/dev/null
   cp -f "$TOUCH_ICONS_DIR"/*.png "$ASSETS/spel2_icons/"
   echo "  staged $(ls -1 "$ASSETS/spel2_icons"/*.png | wc -l) Spelunky 2 touch icons into assets/spel2_icons/"
 fi
+LAUNCHER_ICON_FG="$REPO_ROOT/build/android/launcher_icon/ic_launcher_fg.png"
+if [[ -f "$LAUNCHER_ICON_FG" ]]; then
+  mkdir -p "$STAGE/res/drawable-xxxhdpi"
+  cp -f "$LAUNCHER_ICON_FG" "$STAGE/res/drawable-xxxhdpi/ic_launcher_fg.png"
+  echo "  staged Au ghost_stun adaptive launcher icon foreground"
+else
+  mkdir -p "$STAGE/res/drawable"
+  cp -f "$REPO_ROOT/android/app/src/main/res/drawable/ic_launcher_fg_fallback.xml" "$STAGE/res/drawable/ic_launcher_fg.xml"
+  echo "  staged clean-room fallback launcher icon foreground"
+fi
 if [[ "$BUNDLE_EXE" -eq 1 ]]; then
   SPEL2_EXE="${SPEL2_EXE:-/input/spelunky2/Spel2.exe}"
   if [[ ! -f "$SPEL2_EXE" ]]; then

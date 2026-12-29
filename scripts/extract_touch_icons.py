@@ -188,10 +188,121 @@ def index_bundle(exe_path: pathlib.Path) -> tuple[int, list[tuple[bytes, bool, i
     return key, entries
 
 
+LAUNCHER_ICON_SPEC: tuple[bytes, int, int, int, int, int] = (
+    b"Data/Textures/char_gold.DDS", 128, 10, 11, 11, 12  # Au ghost_stun
+)
+
+
+def scale_rgba_bilinear(
+    src_w: int,
+    src_h: int,
+    src: bytes,
+    dst_w: int,
+    dst_h: int,
+) -> bytearray:
+    out = bytearray(dst_w * dst_h * 4)
+    if src_w <= 0 or src_h <= 0 or dst_w <= 0 or dst_h <= 0:
+        return out
+    x_scale = src_w / dst_w
+    y_scale = src_h / dst_h
+    for dy in range(dst_h):
+        sy = (dy + 0.5) * y_scale - 0.5
+        y0 = max(0, min(src_h - 1, int(sy)))
+        y1 = min(src_h - 1, y0 + 1)
+        fy = max(0.0, min(1.0, sy - y0))
+        inv_fy = 1.0 - fy
+        for dx in range(dst_w):
+            sx = (dx + 0.5) * x_scale - 0.5
+            x0 = max(0, min(src_w - 1, int(sx)))
+            x1 = min(src_w - 1, x0 + 1)
+            fx = max(0.0, min(1.0, sx - x0))
+            inv_fx = 1.0 - fx
+
+            i00 = (y0 * src_w + x0) * 4
+            i10 = (y0 * src_w + x1) * 4
+            i01 = (y1 * src_w + x0) * 4
+            i11 = (y1 * src_w + x1) * 4
+
+            w00 = inv_fx * inv_fy
+            w10 = fx * inv_fy
+            w01 = inv_fx * fy
+            w11 = fx * fy
+
+            a00, a10, a01, a11 = src[i00 + 3], src[i10 + 3], src[i01 + 3], src[i11 + 3]
+            a_sum = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11
+            di = (dy * dst_w + dx) * 4
+            if a_sum <= 0.5:
+                continue
+            # Premultiplied-alpha filtering prevents dark fringes around sprite edges.
+            for ch in range(3):
+                c_num = (
+                    src[i00 + ch] * a00 * w00
+                    + src[i10 + ch] * a10 * w10
+                    + src[i01 + ch] * a01 * w01
+                    + src[i11 + ch] * a11 * w11
+                )
+                out[di + ch] = max(0, min(255, int(round(c_num / a_sum))))
+            out[di + 3] = max(0, min(255, int(round(a_sum))))
+    return out
+
+
+def compose_adaptive_foreground(
+    src_w: int,
+    src_h: int,
+    src_rgba: bytes,
+    canvas_size: int = 432,
+    icon_size: int = 264,
+) -> bytes:
+    scaled = scale_rgba_bilinear(src_w, src_h, src_rgba, icon_size, icon_size)
+    canvas = bytearray(canvas_size * canvas_size * 4)
+    ox = (canvas_size - icon_size) // 2
+    oy = (canvas_size - icon_size) // 2
+    shadow_dy = max(2, canvas_size // 54)
+
+    # Pass 1: subtle soft dark drop shadow behind sprite
+    for y in range(icon_size):
+        cy = oy + y + shadow_dy
+        if not (0 <= cy < canvas_size):
+            continue
+        for x in range(icon_size):
+            sa = scaled[(y * icon_size + x) * 4 + 3]
+            if sa == 0:
+                continue
+            cx = ox + x
+            di = (cy * canvas_size + cx) * 4
+            canvas[di + 3] = min(255, max(canvas[di + 3], (sa * 125) // 255))
+
+    # Pass 2: alpha-over golden sprite on top of shadow
+    for y in range(icon_size):
+        cy = oy + y
+        for x in range(icon_size):
+            si = (y * icon_size + x) * 4
+            sa = scaled[si + 3]
+            if sa == 0:
+                continue
+            di = (cy * canvas_size + ox + x) * 4
+            src_a = sa / 255.0
+            dst_a = canvas[di + 3] / 255.0
+            out_a = src_a + dst_a * (1.0 - src_a)
+            if out_a <= 0.0:
+                continue
+            for ch in range(3):
+                c = (scaled[si + ch] * src_a + canvas[di + ch] * dst_a * (1.0 - src_a)) / out_a
+                canvas[di + ch] = max(0, min(255, int(round(c))))
+            canvas[di + 3] = max(0, min(255, int(round(out_a * 255.0))))
+    return bytes(canvas)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract Spelunky 2 touch icons from Spel2.exe in memory")
     parser.add_argument("--exe", type=pathlib.Path, default=pathlib.Path("/input/spelunky2/Spel2.exe"))
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path("build/android/touch_icons"))
+    parser.add_argument(
+        "--launcher-icon-out",
+        type=pathlib.Path,
+        default=pathlib.Path("build/android/launcher_icon/ic_launcher_fg.png"),
+        help="Optional output path for the 432x432 Android adaptive launcher icon foreground PNG",
+    )
     parser.add_argument("--force", action="store_true", help="Re-extract even if outputs are up to date")
     args = parser.parse_args()
 
@@ -202,11 +313,13 @@ def main() -> int:
     self_mtime = pathlib.Path(__file__).stat().st_mtime
     exe_mtime = args.exe.stat().st_mtime
     expected = [args.out / f"{spec[0]}.png" for spec in TILE_SPECS]
+    if args.launcher_icon_out is not None:
+        expected.append(args.launcher_icon_out)
     if not args.force and all(
         p.is_file() and p.stat().st_size > 0 and p.stat().st_mtime >= exe_mtime and p.stat().st_mtime >= self_mtime
         for p in expected
     ):
-        print(f"[extract_touch_icons] up to date: {args.out} ({len(expected)} icons)")
+        print(f"[extract_touch_icons] up to date: {args.out} ({len(TILE_SPECS)} icons + launcher icon)")
         return 0
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -215,24 +328,28 @@ def main() -> int:
     # Cache decrypted DDS sheets in memory so sheets referenced multiple times are decoded once.
     sheet_cache: dict[bytes, bytes] = {}
     with args.exe.open("rb") as fh:
-        for name, bundle_path, chunk_sz, c0, r0, c1, r1 in TILE_SPECS:
-            if bundle_path not in sheet_cache:
-                target_hash = aa.hash_filepath_v2(key, bundle_path)
-                found: bytes | None = None
-                for fp_hash, is_enc, asset_off, asset_len in entries:
-                    if fp_hash == target_hash or fp_hash.rstrip(b"\0") == target_hash:
-                        fh.seek(asset_off)
-                        raw = fh.read(asset_len)
-                        found = aa.zstd_decompress(aa.decrypt_v2(key, bundle_path, raw)) if is_enc else raw
-                        break
-                if found is None:
-                    sys.stderr.write(
-                        f"[extract_touch_icons] ERROR: {bundle_path.decode('ascii', 'replace')} not found in {args.exe}\n"
-                    )
-                    return 1
+        def load_sheet(bundle_path: bytes) -> bytes | None:
+            if bundle_path in sheet_cache:
+                return sheet_cache[bundle_path]
+            target_hash = aa.hash_filepath_v2(key, bundle_path)
+            found: bytes | None = None
+            for fp_hash, is_enc, asset_off, asset_len in entries:
+                if fp_hash == target_hash or fp_hash.rstrip(b"\0") == target_hash:
+                    fh.seek(asset_off)
+                    raw = fh.read(asset_len)
+                    found = aa.zstd_decompress(aa.decrypt_v2(key, bundle_path, raw)) if is_enc else raw
+                    break
+            if found is not None:
                 sheet_cache[bundle_path] = found
+            return found
 
-            dds = sheet_cache[bundle_path]
+        for name, bundle_path, chunk_sz, c0, r0, c1, r1 in TILE_SPECS:
+            dds = load_sheet(bundle_path)
+            if dds is None:
+                sys.stderr.write(
+                    f"[extract_touch_icons] ERROR: {bundle_path.decode('ascii', 'replace')} not found in {args.exe}\n"
+                )
+                return 1
             tw, th, rgba = decode_dds_tile_to_rgba(
                 dds, c0 * chunk_sz, r0 * chunk_sz, c1 * chunk_sz, r1 * chunk_sz
             )
@@ -240,6 +357,26 @@ def main() -> int:
             out_path = args.out / f"{name}.png"
             write_rgba_png(out_path, sw, sh, sq_rgba)
             print(f"[extract_touch_icons] wrote {out_path} ({sw}x{sh}, {out_path.stat().st_size} bytes)")
+
+        if args.launcher_icon_out is not None:
+            l_path, l_chunk, lc0, lr0, lc1, lr1 = LAUNCHER_ICON_SPEC
+            dds = load_sheet(l_path)
+            if dds is None:
+                sys.stderr.write(
+                    f"[extract_touch_icons] ERROR: {l_path.decode('ascii', 'replace')} not found in {args.exe}\n"
+                )
+                return 1
+            tw, th, rgba = decode_dds_tile_to_rgba(
+                dds, lc0 * l_chunk, lr0 * l_chunk, lc1 * l_chunk, lr1 * l_chunk
+            )
+            sw, sh, sq_rgba = crop_and_pad_square(tw, th, rgba, alpha_thresh=16, pad_fraction=0.04)
+            fg_rgba = compose_adaptive_foreground(sw, sh, sq_rgba, canvas_size=432, icon_size=264)
+            args.launcher_icon_out.parent.mkdir(parents=True, exist_ok=True)
+            write_rgba_png(args.launcher_icon_out, 432, 432, fg_rgba)
+            print(
+                f"[extract_touch_icons] wrote launcher icon {args.launcher_icon_out} "
+                f"(432x432, {args.launcher_icon_out.stat().st_size} bytes)"
+            )
 
     print(f"[extract_touch_icons] OK ({len(TILE_SPECS)} icons extracted to {args.out})")
     return 0
