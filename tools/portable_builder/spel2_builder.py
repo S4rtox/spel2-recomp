@@ -554,6 +554,13 @@ def main() -> int:
             sys.stderr.write("ERROR: pass --fmod-sdk <path> or --no-fmod.\n")
             return 2
 
+    bundle_exe = args.bundle_exe
+    if interactive and not bundle_exe:
+        ans = input(
+            "Bundle Spel2.exe inside the APK (~620 MB all-in-one, skips in-app import)? [y/N]: "
+        ).strip().lower()
+        bundle_exe = ans in ("y", "yes")
+
     out_apk = args.out.expanduser().resolve()
     keystore = (args.keystore.expanduser().resolve() if args.keystore else (bundle / "spel2-local.keystore"))
     recomp_lift = bundle / "bin" / f"recomp_lift{EXE_EXT}"
@@ -627,7 +634,7 @@ def main() -> int:
             touch_icons_dir=icons_dir,
             launcher_icon_fg=launcher_icon_fg,
             fmod_files=fmod_files,
-            bundle_exe_path=(exe_path if args.bundle_exe else None),
+            bundle_exe_path=(exe_path if bundle_exe else None),
             keystore=keystore,
             out_apk=out_apk,
         )
@@ -637,7 +644,7 @@ def main() -> int:
         print(f"\nDONE in {total_s:.1f}s -> {out_apk} ({size_mb:.1f} MB)")
         print("  16 KB zipalign: OK | apksigner verify: OK | debuggable: false")
         print(f"  Install: adb install --user 0 -r \"{out_apk}\"")
-        if not args.bundle_exe:
+        if not bundle_exe:
             print("  Then open the app and tap 'Import Spel2.exe' (or push via adb).")
         return 0
     finally:

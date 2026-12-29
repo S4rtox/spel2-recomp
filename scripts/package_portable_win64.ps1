@@ -61,6 +61,9 @@ Copy-Item -LiteralPath (Join-Path $RepoRoot "tools\portable_builder\build-apk.ba
 
 $Bt = Join-Path $AndroidSdkRoot "build-tools\35.0.0"
 Copy-Item -LiteralPath (Join-Path $Bt "zipalign.exe") -Destination (Join-Path $Stage "bin\zipalign.exe") -Force
+Get-ChildItem -LiteralPath $Bt -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Stage "bin\$($_.Name)") -Force
+}
 Copy-Item -LiteralPath (Join-Path $Bt "lib\d8.jar") -Destination (Join-Path $Stage "tools\d8.jar") -Force
 Copy-Item -LiteralPath (Join-Path $Bt "lib\apksigner.jar") -Destination (Join-Path $Stage "tools\apksigner.jar") -Force
 
@@ -71,6 +74,9 @@ Write-Host "Building minimal jlink JRE..."
 if ($LASTEXITCODE -ne 0) { throw "jlink failed" }
 
 $Llvm = Join-Path $NdkHome "toolchains\llvm\prebuilt\windows-x86_64"
+if (Test-Path -LiteralPath (Join-Path $Llvm "bin\clang.exe")) {
+    Copy-Item -LiteralPath (Join-Path $Llvm "bin\clang.exe") -Destination (Join-Path $Stage "ndk\bin\clang.exe") -Force
+}
 Copy-Item -LiteralPath (Join-Path $Llvm "bin\clang++.exe") -Destination (Join-Path $Stage "ndk\bin\clang++.exe") -Force
 Copy-Item -LiteralPath (Join-Path $Llvm "bin\lld.exe") -Destination (Join-Path $Stage "ndk\bin\lld.exe") -Force
 Copy-Item -LiteralPath (Join-Path $Llvm "bin\ld.lld.exe") -Destination (Join-Path $Stage "ndk\bin\ld.lld.exe") -Force

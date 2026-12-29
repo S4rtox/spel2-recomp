@@ -29,6 +29,76 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(spel2_precompile_dxbc PRIVATE PkgConfig::VKD3D_SHADER)
 endif()
 
+set(SPEL2_RUNTIME_SOURCES
+  src/main.cpp
+  src/hle/memory_39bit.cpp
+  src/hle/win32_fs.cpp
+  src/hle/win32_gaps.cpp
+  src/hle/user32_gaps.cpp
+  src/hle/ucrt_gaps.cpp
+  src/hle/vcruntime_gaps.cpp
+  src/hle/msvcp140_gaps.cpp
+  src/hle/steam_stub.cpp
+  src/hle/discord_stub.cpp
+  src/hle/fmod_bridge.cpp
+  src/hle/input_sdl3.cpp
+  src/hle/gfx/d3d11_dxvk.cpp
+  src/shaders/dxbc_cache.cpp
+)
+
+if(ANDROID)
+  set(SPEL2_ANDROID_SYSROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/android/sysroot" CACHE PATH "Staged Android sysroot (SDL3 + dxvk-native)")
+  set(SPEL2_ANDROID_MARCH "armv8.2-a+dotprod+rcpc" CACHE STRING "ARM64 -march target for Android build")
+  find_library(ANDROID_DXVK_D3D11 dxvk_d3d11 PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+  find_library(ANDROID_DXVK_DXGI dxvk_dxgi PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
+
+  foreach(_rt recomp_base recomp_log recomp_x86 recomp_x87 recomp_pe recomp_win32 recomp_ucrt)
+    if(TARGET ${_rt})
+      target_compile_options(${_rt} PRIVATE -O3 "-march=${SPEL2_ANDROID_MARCH}")
+    endif()
+  endforeach()
+
+  # Clean-room object targets (can be built on CI with zero Spel2.exe / generated/).
+  add_library(spel2_runtime_objs OBJECT ${SPEL2_RUNTIME_SOURCES} src/android_jni.cpp)
+  set_target_properties(spel2_runtime_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(spel2_runtime_objs PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${SWARC_DIR}/src"
+    "${SWARC_DIR}/platforms/win32/src"
+    "${SPEL2_ANDROID_SYSROOT}/include"
+    "${SPEL2_ANDROID_SYSROOT}/include/dxvk"
+    "${SPEL2_ANDROID_SYSROOT}/include/dxvk/windows"
+    "${SPEL2_ANDROID_SYSROOT}/include/dxvk/directx"
+  )
+  target_compile_features(spel2_runtime_objs PRIVATE cxx_std_20)
+  target_compile_definitions(spel2_runtime_objs PRIVATE
+    SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1
+    DXVK_WSI_SDL3=1
+  )
+  target_compile_options(spel2_runtime_objs PRIVATE "-march=${SPEL2_ANDROID_MARCH}")
+
+  add_library(spel2_lifted_table_obj OBJECT "${SWARC_DIR}/src/x86/lifted_table.cpp")
+  set_target_properties(spel2_lifted_table_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(spel2_lifted_table_obj PRIVATE "${SWARC_DIR}/src")
+  target_compile_features(spel2_lifted_table_obj PRIVATE cxx_std_20)
+  target_compile_definitions(spel2_lifted_table_obj PRIVATE
+    RECOMP_FAST_FP=2
+    RECOMP_INLINE_DISPATCH=1
+  )
+  target_compile_options(spel2_lifted_table_obj PRIVATE
+    -O3 -g0 -fno-strict-aliasing -ffp-contract=off -fno-fast-math -fno-stack-protector
+    "-march=${SPEL2_ANDROID_MARCH}"
+  )
+
+  if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    find_program(SPEL2_LLD ld.lld)
+    if(SPEL2_LLD)
+      target_compile_options(spel2_runtime_objs PRIVATE -O3 -flto=thin)
+      target_compile_options(spel2_lifted_table_obj PRIVATE -flto=thin)
+    endif()
+  endif()
+endif()
+
 set(SPEL2_GENERATED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/generated" CACHE PATH "Lifted C++ directory")
 recomp_add_lifted(spel2_lifted "${SPEL2_GENERATED_DIR}")
 
@@ -37,57 +107,15 @@ if(TARGET spel2_lifted)
     target_compile_definitions(spel2_lifted PRIVATE RECOMP_FAST_FP=2 RECOMP_INLINE_DISPATCH=1)
   endif()
 
-  set(SPEL2_RUNTIME_SOURCES
-    src/main.cpp
-    src/hle/memory_39bit.cpp
-    src/hle/win32_fs.cpp
-    src/hle/win32_gaps.cpp
-    src/hle/user32_gaps.cpp
-    src/hle/ucrt_gaps.cpp
-    src/hle/vcruntime_gaps.cpp
-    src/hle/msvcp140_gaps.cpp
-    src/hle/steam_stub.cpp
-    src/hle/discord_stub.cpp
-    src/hle/fmod_bridge.cpp
-    src/hle/input_sdl3.cpp
-    src/hle/gfx/d3d11_dxvk.cpp
-    src/shaders/dxbc_cache.cpp
-    $<TARGET_OBJECTS:spel2_lifted>
-  )
-
   if(ANDROID)
-    set(SPEL2_ANDROID_SYSROOT "${CMAKE_CURRENT_SOURCE_DIR}/build/android/sysroot" CACHE PATH "Staged Android sysroot (SDL3 + dxvk-native)")
-    set(SPEL2_ANDROID_MARCH "armv8.2-a+dotprod+rcpc" CACHE STRING "ARM64 -march target for Android build")
-    find_library(ANDROID_DXVK_D3D11 dxvk_d3d11 PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-    find_library(ANDROID_DXVK_DXGI dxvk_dxgi PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-
-    add_library(spel2 SHARED ${SPEL2_RUNTIME_SOURCES} src/android_jni.cpp)
-    target_include_directories(spel2 PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/src"
-      "${SPEL2_ANDROID_SYSROOT}/include"
-      "${SPEL2_ANDROID_SYSROOT}/include/dxvk"
-      "${SPEL2_ANDROID_SYSROOT}/include/dxvk/windows"
-      "${SPEL2_ANDROID_SYSROOT}/include/dxvk/directx"
-    )
-    target_compile_features(spel2 PRIVATE cxx_std_20)
-    target_compile_definitions(spel2 PRIVATE
-      SPEL2_DISABLE_RUNTIME_D3DCOMPILER=1
-      DXVK_WSI_SDL3=1
+    add_library(spel2 SHARED
+      $<TARGET_OBJECTS:spel2_runtime_objs>
+      $<TARGET_OBJECTS:spel2_lifted>
     )
     target_compile_options(spel2_lifted PRIVATE -fno-stack-protector "-march=${SPEL2_ANDROID_MARCH}")
-    target_compile_options(spel2 PRIVATE "-march=${SPEL2_ANDROID_MARCH}")
-    foreach(_rt recomp_base recomp_log recomp_x86 recomp_x87 recomp_pe recomp_win32 recomp_ucrt)
-      if(TARGET ${_rt})
-        target_compile_options(${_rt} PRIVATE -O3 "-march=${SPEL2_ANDROID_MARCH}")
-      endif()
-    endforeach()
-    if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-      find_program(SPEL2_LLD ld.lld)
-      if(SPEL2_LLD)
-        target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
-        target_compile_options(spel2 PRIVATE -O3 -flto=thin)
-        target_link_options(spel2 PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
-      endif()
+    if(SPEL2_THIN_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND SPEL2_LLD)
+      target_compile_options(spel2_lifted PRIVATE -O3 -flto=thin)
+      target_link_options(spel2 PRIVATE -fuse-ld=lld -flto=thin -Wl,--thinlto-jobs=4)
     endif()
     target_link_libraries(spel2 PRIVATE
       recomp_win32
@@ -107,7 +135,7 @@ if(TARGET spel2_lifted)
       pkg_check_modules(VKD3D_SHADER REQUIRED IMPORTED_TARGET libvkd3d-shader)
     endif()
 
-    add_executable(spel2_recomp ${SPEL2_RUNTIME_SOURCES})
+    add_executable(spel2_recomp ${SPEL2_RUNTIME_SOURCES} $<TARGET_OBJECTS:spel2_lifted>)
     target_include_directories(spel2_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_features(spel2_recomp PRIVATE cxx_std_20)
     if(SPEL2_DISABLE_RUNTIME_D3DCOMPILER)

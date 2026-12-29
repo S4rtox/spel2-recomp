@@ -2,11 +2,30 @@
 set -euo pipefail
 
 # Packages clean-room, zero-dependency Portable Android APK Builder artifacts:
-#   - build/portable/android_common.tar.gz       (OS-independent clean-room template & libs)
-#   - build/portable/spel2-builder-linux-x64.tar.gz  (ready-to-run Linux x86-64 bundle)
+#   - build/portable/android_common.tar.gz          (OS-independent clean-room template & libs)
+#   - build/portable/spel2-builder-linux-x64.tar.gz (ready-to-run Linux x86-64 bundle)
 #
+# Works with ZERO Spel2.exe / ZERO FMOD SDK present (safe for GitHub Actions CI).
 # Strict clean-room invariant: fails loudly if ANY Spel2.exe, libspel2.so,
 # dxbc_cache.bin, libfmod*.so, fmod.jar, spel2_icons, or classes2.dex is present.
+
+HOST_BIN_DIR=""
+HOST_VKD3D_LIB=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host-bin-dir)
+      [[ $# -ge 2 ]] || { echo "Missing value for --host-bin-dir" >&2; exit 2; }
+      HOST_BIN_DIR="$2"; shift 2 ;;
+    --host-vkd3d-lib)
+      [[ $# -ge 2 ]] || { echo "Missing value for --host-vkd3d-lib" >&2; exit 2; }
+      HOST_VKD3D_LIB="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 [--host-bin-dir <dir>] [--host-vkd3d-lib <libvkd3d-shader.so.1>]"
+      exit 0 ;;
+    *)
+      echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -16,6 +35,7 @@ PORTABLE_ROOT="$REPO_ROOT/build/portable"
 COMMON_STAGE="$PORTABLE_ROOT/common_stage"
 LINUX_STAGE="$PORTABLE_ROOT/spel2-builder-linux-x64"
 TEMPLATE_STAGE="$PORTABLE_ROOT/template_stage"
+RUNTIME_BUILD="$PORTABLE_ROOT/runtime_android"
 DEPS_DIR="$PORTABLE_ROOT/deps"
 
 PY_VER_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
@@ -23,32 +43,78 @@ PY_ARCHIVE="$DEPS_DIR/python-3.14-linux-x64.tar.gz"
 
 mkdir -p "$PORTABLE_ROOT" "$DEPS_DIR"
 
-echo "=== [1/6] Build standalone host tools (dev container) ==="
-./scripts/dk dev bash -euo pipefail -c '
-  python3 scripts/prepare_swarc.py
-  cmake -S tools/portable_host -B build/portable/host_linux -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=clang \
-    -DCMAKE_CXX_COMPILER=clang++ \
-    -DFETCHCONTENT_SOURCE_DIR_ZYDIS=/workspace/build/dev/_deps/zydis-src
-  cmake --build build/portable/host_linux -j "$(nproc)"
-'
+if [[ -z "$HOST_BIN_DIR" ]]; then
+  echo "=== [1/6] Build standalone host tools (dev container) ==="
+  ./scripts/dk dev bash -euo pipefail -c '
+    python3 scripts/prepare_swarc.py
+    EXTRA=()
+    if [[ -d /workspace/build/dev/_deps/zydis-src ]]; then
+      EXTRA+=(-DFETCHCONTENT_SOURCE_DIR_ZYDIS=/workspace/build/dev/_deps/zydis-src)
+    fi
+    cmake -S tools/portable_host -B build/portable/host_linux -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=clang \
+      -DCMAKE_CXX_COMPILER=clang++ \
+      "${EXTRA[@]}"
+    cmake --build build/portable/host_linux -j "$(nproc)"
+  '
+  HOST_BIN_DIR="$PORTABLE_ROOT/host_linux"
+else
+  echo "=== [1/6] Using pre-built host tools from $HOST_BIN_DIR ==="
+  HOST_BIN_DIR="$(cd "$HOST_BIN_DIR" && pwd)"
+fi
 
-echo "=== [2/6] Ensure clean-room Android deps & runtime objs exist (android container) ==="
+echo "=== [2/6] Build clean-room Android deps & runtime objs (ZERO Spel2.exe needed) ==="
 ./scripts/dk android bash -euo pipefail -c '
-  if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]]; then
+  SYSROOT="build/android/sysroot"
+  if [[ ! -f "$SYSROOT/lib/libdxvk_d3d11.so" ]] || [[ ! -f "$SYSROOT/lib/libSDL3.so" ]]; then
     ./scripts/build_android_deps.sh
   fi
-  if [[ ! -f build/android/build-spel2/CMakeFiles/spel2.dir/src/main.cpp.o ]]; then
-    ./scripts/build_android_native.sh
+  python3 scripts/prepare_swarc.py
+
+  COREMATH_COMMIT="74fcd1094a316164c94481f40f5c9658439bee63"
+  COREMATH_DIR="build/deps/coremath"
+  if [[ ! -d "$COREMATH_DIR/.git" ]] || [[ "$(git -C "$COREMATH_DIR" rev-parse HEAD 2>/dev/null || true)" != "$COREMATH_COMMIT" ]]; then
+    rm -rf "$COREMATH_DIR"
+    mkdir -p "$(dirname "$COREMATH_DIR")"
+    git init "$COREMATH_DIR"
+    git -C "$COREMATH_DIR" remote add origin https://github.com/Cactus-proj/core-math.git
+    git -C "$COREMATH_DIR" fetch --depth 1 origin "$COREMATH_COMMIT"
+    git -C "$COREMATH_DIR" checkout --detach FETCH_HEAD
   fi
+
+  EXTRA=()
+  if [[ -d build/dev/_deps/softfloat-src/source ]]; then
+    EXTRA+=(-DFETCHCONTENT_SOURCE_DIR_SOFTFLOAT="/workspace/build/dev/_deps/softfloat-src")
+  fi
+
+  cmake -S . -B build/portable/runtime_android -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-29 \
+    -DANDROID_STL=c++_shared \
+    -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_PREFIX_PATH="/workspace/$SYSROOT" \
+    -DCMAKE_FIND_ROOT_PATH="/workspace/$SYSROOT" \
+    -DSDL3_DIR="/workspace/$SYSROOT/lib/cmake/SDL3" \
+    -DSPEL2_ANDROID_SYSROOT="/workspace/$SYSROOT" \
+    -DSPEL2_GENERATED_DIR=/tmp/spel2_no_generated \
+    -DFETCHCONTENT_SOURCE_DIR_COREMATH="/workspace/$COREMATH_DIR" \
+    "${EXTRA[@]}"
+
+  cmake --build build/portable/runtime_android \
+    --target spel2_runtime_objs spel2_lifted_table_obj recomp_win32 recomp_ucrt recomp_gfx \
+    -j "$(nproc)"
 '
 
 echo "=== [3/6] Build clean-room apk_template.apk (android container, ZERO game/FMOD bytes) ==="
 ./scripts/dk android bash -euo pipefail -c '
   STAGE="build/portable/template_stage"
   SYSROOT="build/android/sysroot"
-  BUILD_SPEL2="build/android/build-spel2"
+  RUNTIME_BUILD="build/portable/runtime_android"
   NDK_LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
 
   rm -rf "$STAGE"
@@ -58,7 +124,7 @@ echo "=== [3/6] Build clean-room apk_template.apk (android container, ZERO game/
   cp -f "$SYSROOT/lib/libSDL3.so" "$STAGE/jniLibs/arm64-v8a/"
   cp -f "$SYSROOT/lib/libdxvk_dxgi.so" "$STAGE/jniLibs/arm64-v8a/"
   cp -f "$SYSROOT/lib/libdxvk_d3d11.so" "$STAGE/jniLibs/arm64-v8a/"
-  find "$BUILD_SPEL2/swarc" -maxdepth 4 -name "librecomp_*.so" -exec cp -f {} "$STAGE/jniLibs/arm64-v8a/" \;
+  find "$RUNTIME_BUILD/swarc" -maxdepth 4 -name "librecomp_*.so" -exec cp -f {} "$STAGE/jniLibs/arm64-v8a/" \;
 
   # Verify 16 KB ELF LOAD alignment on every template .so
   READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
@@ -71,7 +137,7 @@ echo "=== [3/6] Build clean-room apk_template.apk (android container, ZERO game/
   done
 
   # Procedurally generate a 432x432 clean-room placeholder launcher icon PNG
-  # so the resource slot exists with a predictable unique byte payload for replacement.
+  # so the resource slot exists for replacement with the user BYOC sprite.
   python3 - "$STAGE/res/drawable-xxxhdpi/ic_launcher_fg.png" <<'\''PY'\''
 import pathlib, struct, sys, zlib
 w = h = 432
@@ -79,7 +145,6 @@ row = bytearray(1 + w * 4)
 row[0] = 0
 for x in range(w):
     off = 1 + x * 4
-    # Distinct clean-room gold marker stripe (replaced with user BYOC sprite at build time)
     if 140 <= x < 292:
         row[off:off+4] = bytes([0xE6, 0xB8, 0x5C, 0xFF])
     else:
@@ -140,13 +205,12 @@ cp -f "$PORTABLE_ROOT/apk_template.apk" "$COMMON_STAGE/apk_template.apk"
 cp -f "$PORTABLE_ROOT/manifest.json" "$COMMON_STAGE/manifest.json"
 cp -f "$TEMPLATE_STAGE/jniLibs/arm64-v8a/"*.so "$COMMON_STAGE/android_libs/"
 
-# Copy precompiled clean-room Spel2 runtime objects (ZERO generated/ objects!)
-BUILD_SPEL2="$REPO_ROOT/build/android/build-spel2"
-cp -f "$BUILD_SPEL2/CMakeFiles/spel2.dir/src/"*.o "$COMMON_STAGE/runtime_objs/"
-cp -f "$BUILD_SPEL2/CMakeFiles/spel2.dir/src/hle/"*.o "$COMMON_STAGE/runtime_objs/"
-cp -f "$BUILD_SPEL2/CMakeFiles/spel2.dir/src/hle/gfx/"*.o "$COMMON_STAGE/runtime_objs/"
-cp -f "$BUILD_SPEL2/CMakeFiles/spel2.dir/src/shaders/"*.o "$COMMON_STAGE/runtime_objs/"
-cp -f "$BUILD_SPEL2/CMakeFiles/spel2_lifted.dir/build/swarc_src/src/x86/lifted_table.cpp.o" "$COMMON_STAGE/runtime_objs/"
+# Copy precompiled clean-room runtime objects (ZERO generated/ objects!)
+cp -f "$RUNTIME_BUILD/CMakeFiles/spel2_runtime_objs.dir/src/"*.o "$COMMON_STAGE/runtime_objs/"
+cp -f "$RUNTIME_BUILD/CMakeFiles/spel2_runtime_objs.dir/src/hle/"*.o "$COMMON_STAGE/runtime_objs/"
+cp -f "$RUNTIME_BUILD/CMakeFiles/spel2_runtime_objs.dir/src/hle/gfx/"*.o "$COMMON_STAGE/runtime_objs/"
+cp -f "$RUNTIME_BUILD/CMakeFiles/spel2_runtime_objs.dir/src/shaders/"*.o "$COMMON_STAGE/runtime_objs/"
+cp -f "$RUNTIME_BUILD/CMakeFiles/spel2_lifted_table_obj.dir/build/swarc_src/src/x86/lifted_table.cpp.o" "$COMMON_STAGE/runtime_objs/"
 
 # Copy SwARc headers needed to compile lifted C++ files
 cp -a "$REPO_ROOT/build/swarc_src/src/runtime" "$COMMON_STAGE/swarc_include/"
@@ -156,11 +220,12 @@ find "$COMMON_STAGE/swarc_include" -type f ! \( -name '*.h' -o -name '*.hpp' -o 
 # Copy clean-room metadata (addresses, hashes, labels ONLY)
 cp -a "$REPO_ROOT/metadata/"* "$COMMON_STAGE/metadata/"
 
-# Copy pure-Python builder scripts
+# Copy pure-Python builder scripts and end-user README.txt
 cp -f "$REPO_ROOT/tools/portable_builder/spel2_builder.py" "$COMMON_STAGE/builder/"
 cp -f "$REPO_ROOT/scripts/audit_assets.py" "$COMMON_STAGE/builder/"
 cp -f "$REPO_ROOT/scripts/precompile_shaders.py" "$COMMON_STAGE/builder/"
 cp -f "$REPO_ROOT/scripts/extract_touch_icons.py" "$COMMON_STAGE/builder/"
+cp -f "$REPO_ROOT/tools/portable_builder/README.txt" "$COMMON_STAGE/README.txt"
 
 tar -C "$COMMON_STAGE" -czf "$PORTABLE_ROOT/android_common.tar.gz" .
 echo "  android_common.tar.gz: $(du -h "$PORTABLE_ROOT/android_common.tar.gz" | awk '{print $1}')"
@@ -175,18 +240,22 @@ rm -rf "$LINUX_STAGE"
 mkdir -p "$LINUX_STAGE/bin" "$LINUX_STAGE/lib" "$LINUX_STAGE/tools" "$LINUX_STAGE/ndk/bin" "$LINUX_STAGE/ndk/lib/clang/18/lib/linux/aarch64" "$LINUX_STAGE/ndk/sysroot/usr/lib/aarch64-linux-android"
 
 cp -a "$COMMON_STAGE/"* "$LINUX_STAGE/"
-cp -f "$PORTABLE_ROOT/host_linux/recomp_lift" "$LINUX_STAGE/bin/"
-cp -f "$PORTABLE_ROOT/host_linux/spel2_precompile_dxbc" "$LINUX_STAGE/bin/"
+cp -f "$HOST_BIN_DIR/recomp_lift" "$LINUX_STAGE/bin/"
+cp -f "$HOST_BIN_DIR/spel2_precompile_dxbc" "$LINUX_STAGE/bin/"
 cp -f "$REPO_ROOT/tools/portable_builder/build-apk.sh" "$LINUX_STAGE/build-apk.sh"
 chmod +x "$LINUX_STAGE/build-apk.sh" "$LINUX_STAGE/bin/"*
 
 # Extract standalone Python 3.14
 tar -xzf "$PY_ARCHIVE" -C "$LINUX_STAGE"
 
-# Copy host libvkd3d-shader.so.1 from dev container & Android build-tools/JRE/trimmed NDK from android container
-./scripts/dk dev bash -euo pipefail -c '
-  cp -L /usr/lib/x86_64-linux-gnu/libvkd3d-shader.so.1 build/portable/spel2-builder-linux-x64/lib/
-'
+# Copy host libvkd3d-shader.so.1 (matching host tools) & Android build-tools/JRE/trimmed NDK
+if [[ -n "$HOST_VKD3D_LIB" ]]; then
+  cp -L "$HOST_VKD3D_LIB" "$LINUX_STAGE/lib/libvkd3d-shader.so.1"
+else
+  ./scripts/dk dev bash -euo pipefail -c '
+    cp -L /usr/lib/x86_64-linux-gnu/libvkd3d-shader.so.1 build/portable/spel2-builder-linux-x64/lib/
+  '
+fi
 ./scripts/dk android bash -euo pipefail -c '
   OUT="build/portable/spel2-builder-linux-x64"
   LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
@@ -225,7 +294,6 @@ tar -xzf "$PY_ARCHIVE" -C "$LINUX_STAGE"
   chmod -R a+rX "$OUT/ndk" "$OUT/jre" "$OUT/tools" "$OUT/lib" "$OUT/bin"
 '
 
-# Make zipalign find its bundled libc++.so via LD_LIBRARY_PATH (already set by build-apk.sh)
 echo "=== [6/6] Clean-room audit & archive ==="
 python3 - "$LINUX_STAGE" <<'PY'
 import pathlib, sys, zipfile
