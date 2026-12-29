@@ -46,7 +46,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
     }
 
@@ -68,7 +68,9 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
+            debuggable false
             minifyEnabled false
+            signingConfig signingConfigs.debug
         }
     }
 }

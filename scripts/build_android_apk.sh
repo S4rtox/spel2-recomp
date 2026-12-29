@@ -68,6 +68,16 @@ cp -f "$BUILD_SPEL2/libspel2.so" "$JNILIBS/"
 echo "  staged jniLibs/arm64-v8a:"
 ls -lh "$JNILIBS" | sed 's/^/    /'
 
+NDK_READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+for so in "$JNILIBS"/*.so; do
+  bad_align="$("$NDK_READELF" -lW "$so" | awk '$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}')"
+  if [[ -n "$bad_align" ]]; then
+    echo "ERROR: $(basename "$so") has LOAD segment alignment < 16 KB ($bad_align)" >&2
+    exit 1
+  fi
+done
+echo "  16 KB ELF LOAD alignment: OK (all staged .so files)"
+
 cp -f "$DXBC_CACHE" "$ASSETS/dxbc_cache.bin"
 TOUCH_ICONS_DIR="$REPO_ROOT/build/android/touch_icons"
 if [[ -d "$TOUCH_ICONS_DIR" ]] && compgen -G "$TOUCH_ICONS_DIR/*.png" >/dev/null; then
@@ -107,17 +117,18 @@ if [[ ! -f "$DEBUG_KEYSTORE" ]]; then
     -dname "CN=Android Debug,O=Android,C=US"
 fi
 
-echo "=== [3/4] Assemble debug APK with Gradle (spel2Debug=$([[ "$DEBUG_BUILD" -eq 1 ]] && echo true || echo false)) ==="
-SPEL2_DEBUG_PROP="false"
+OUT_APK="$REPO_ROOT/build/android/spel2-android-built.apk"
 if [[ "$DEBUG_BUILD" -eq 1 ]]; then
-  SPEL2_DEBUG_PROP="true"
+  echo "=== [3/4] Assemble debug APK with Gradle (spel2Debug=true) ==="
+  gradle --no-daemon -p "$REPO_ROOT/android" -Pspel2Debug=true assembleDebug
+  cp -f "$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk" "$OUT_APK"
+else
+  echo "=== [3/4] Assemble release APK with Gradle (spel2Debug=false, non-debuggable) ==="
+  gradle --no-daemon -p "$REPO_ROOT/android" -Pspel2Debug=false assembleRelease
+  cp -f "$REPO_ROOT/android/app/build/outputs/apk/release/app-release.apk" "$OUT_APK"
 fi
-gradle --no-daemon -p "$REPO_ROOT/android" -Pspel2Debug="$SPEL2_DEBUG_PROP" assembleDebug
 
-OUT_APK="$REPO_ROOT/build/android/spel2-android-debug.apk"
-cp -f "$REPO_ROOT/android/app/build/outputs/apk/debug/app-debug.apk" "$OUT_APK"
-
-echo "=== [4/4] Verify APK contents ==="
+echo "=== [4/4] Verify APK contents, 16 KB alignment & debuggable flag ==="
 APK_LIST="$(unzip -l "$OUT_APK")"
 for req in \
   'lib/arm64-v8a/libc++_shared.so' \
@@ -139,6 +150,19 @@ if [[ -f "$JNILIBS/libfmodstudio.so" ]]; then
       exit 1
     fi
   done
+fi
+
+BUILD_TOOLS_DIR="${ANDROID_SDK_ROOT:-/opt/android-sdk}/build-tools/35.0.0"
+if [[ -x "$BUILD_TOOLS_DIR/zipalign" ]]; then
+  "$BUILD_TOOLS_DIR/zipalign" -c -P 16 4 "$OUT_APK"
+  echo "  zipalign -P 16: OK"
+fi
+if [[ "$DEBUG_BUILD" -eq 0 ]] && [[ -x "$BUILD_TOOLS_DIR/aapt2" ]]; then
+  if "$BUILD_TOOLS_DIR/aapt2" dump badging "$OUT_APK" | grep -q 'application-debuggable'; then
+    echo "ERROR: release APK unexpectedly has application-debuggable set" >&2
+    exit 1
+  fi
+  echo "  debuggable flag: false (release)"
 fi
 echo "  APK verified: $OUT_APK ($(du -h "$OUT_APK" | awk '{print $1}'))"
 echo "=== [android-apk] PASSED ==="

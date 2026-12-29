@@ -216,7 +216,19 @@ python3 scripts/extract_touch_icons.py --exe /input/spelunky2/Spel2.exe --out bu
     $AndroidScript = @'
 EXPECTED_DXVK_STAMP="$(cat patches/dxvk/*.patch | sha256sum | awk '{print $1}')"
 CURRENT_DXVK_STAMP="$(cat build/android/src/dxvk-native/.spel2_patch_stamp 2>/dev/null || true)"
+READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+NEED_DEPS=0
 if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]] || [[ "$CURRENT_DXVK_STAMP" != "$EXPECTED_DXVK_STAMP" ]]; then
+  NEED_DEPS=1
+else
+  for so in build/android/sysroot/lib/libSDL3.so build/android/sysroot/lib/libdxvk_d3d11.so build/android/sysroot/lib/libdxvk_dxgi.so; do
+    if [[ -n "$("$READELF" -lW "$so" | awk '$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}')" ]]; then
+      NEED_DEPS=1
+      break
+    fi
+  done
+fi
+if [[ "$NEED_DEPS" -eq 1 ]]; then
   ./scripts/build_android_deps.sh
 fi
 ./scripts/build_android_apk.sh "$@"
@@ -251,7 +263,7 @@ fi
 }
 
 Write-Host "=== [5/5] Copy output APK ==="
-$BuiltApk = Join-Path $RepoRoot "build\android\spel2-android-debug.apk"
+$BuiltApk = Join-Path $RepoRoot "build\android\spel2-android-built.apk"
 if (-not (Test-Path -LiteralPath $BuiltApk -PathType Leaf)) {
     [Console]::Error.WriteLine("ERROR: expected APK not found at $BuiltApk")
     exit 1

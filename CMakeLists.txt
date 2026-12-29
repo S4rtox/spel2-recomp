@@ -10,6 +10,7 @@ option(SPEL2_THIN_LTO "Build spel2_lifted and spel2_recomp with ThinLTO (-flto=t
 option(SPEL2_DISABLE_RUNTIME_D3DCOMPILER "Disable runtime libvkd3d-shader fallback (require precompiled DXBC cache)" OFF)
 if(ANDROID)
   set(SPEL2_DISABLE_RUNTIME_D3DCOMPILER ON CACHE BOOL "" FORCE)
+  add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 endif()
 
 set(RECOMP_LIFT_NONCALL_EXCEPTIONS OFF CACHE BOOL "" FORCE)

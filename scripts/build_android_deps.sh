@@ -58,6 +58,8 @@ cmake -S "$SDL_SRC" -B "$SDL_BUILD" -G Ninja \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM="android-$ANDROID_API" \
   -DANDROID_STL=c++_shared \
+  -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+  -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -112,7 +114,17 @@ endian = 'little'
 [built-in options]
 c_args = ['-I${SYSROOT}/include']
 cpp_args = ['-I${SYSROOT}/include']
+c_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
+cpp_link_args = ['-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384']
 EOF
+
+DXVK_CROSS_STAMP="$ANDROID_ROOT/.dxvk_cross_stamp"
+EXPECTED_CROSS_STAMP="$(sha256sum "$CROSS_FILE" | awk '{print $1}')"
+CURRENT_CROSS_STAMP="$(cat "$DXVK_CROSS_STAMP" 2>/dev/null || true)"
+if [[ "$CURRENT_CROSS_STAMP" != "$EXPECTED_CROSS_STAMP" ]]; then
+  rm -rf "$DXVK_BUILD"
+  printf '%s\n' "$EXPECTED_CROSS_STAMP" > "$DXVK_CROSS_STAMP"
+fi
 
 if [[ ! -f "$DXVK_BUILD/build.ninja" ]]; then
   meson setup "$DXVK_BUILD" "$DXVK_SRC" \
@@ -158,6 +170,12 @@ for lib in libSDL3.so libdxvk_d3d11.so libdxvk_dxgi.so; do
     echo "ERROR: $lib unexpectedly depends on desktop Linux libraries" >&2
     exit 1
   fi
+  bad_align="$("$NDK_BIN/llvm-readelf" -lW "$path" | awk '$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}')"
+  if [[ -n "$bad_align" ]]; then
+    echo "ERROR: $lib has LOAD segment alignment < 16 KB ($bad_align)" >&2
+    exit 1
+  fi
+  echo "    16 KB LOAD alignment: OK"
 done
 
 D3D11_EXPORTS="$("$NDK_BIN/llvm-nm" -D --defined-only "$SYSROOT/lib/libdxvk_d3d11.so" | grep ' T ' || true)"

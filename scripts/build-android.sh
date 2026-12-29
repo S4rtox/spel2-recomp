@@ -192,7 +192,19 @@ CURRENT_DXVK_STAMP="$(cat "$REPO_ROOT/build/android/src/dxvk-native/.spel2_patch
 
 if [[ "$NO_FMOD" -eq 1 ]]; then
   SPELUNKY2_DIR="$GAME_DIR" ./scripts/dk android env "EXPECTED_DXVK_STAMP=$EXPECTED_DXVK_STAMP" "CURRENT_DXVK_STAMP=$CURRENT_DXVK_STAMP" bash -euo pipefail -c '
+    READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+    NEED_DEPS=0
     if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]] || [[ "$CURRENT_DXVK_STAMP" != "$EXPECTED_DXVK_STAMP" ]]; then
+      NEED_DEPS=1
+    else
+      for so in build/android/sysroot/lib/libSDL3.so build/android/sysroot/lib/libdxvk_d3d11.so build/android/sysroot/lib/libdxvk_dxgi.so; do
+        if [[ -n "$("$READELF" -lW "$so" | awk '\''$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}'\'')" ]]; then
+          NEED_DEPS=1
+          break
+        fi
+      done
+    fi
+    if [[ "$NEED_DEPS" -eq 1 ]]; then
       ./scripts/build_android_deps.sh
     fi
     ./scripts/build_android_apk.sh "$@"
@@ -200,7 +212,19 @@ if [[ "$NO_FMOD" -eq 1 ]]; then
 else
   SPELUNKY2_DIR="$GAME_DIR" FMOD_SDK_DIR="$FMOD_MOUNT_DIR" ./scripts/dk android \
     "${FMOD_CONTAINER_ENV[@]}" env "EXPECTED_DXVK_STAMP=$EXPECTED_DXVK_STAMP" "CURRENT_DXVK_STAMP=$CURRENT_DXVK_STAMP" bash -euo pipefail -c '
+      READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+      NEED_DEPS=0
       if [[ ! -f build/android/sysroot/lib/libdxvk_d3d11.so ]] || [[ ! -f build/android/sysroot/lib/libSDL3.so ]] || [[ "$CURRENT_DXVK_STAMP" != "$EXPECTED_DXVK_STAMP" ]]; then
+        NEED_DEPS=1
+      else
+        for so in build/android/sysroot/lib/libSDL3.so build/android/sysroot/lib/libdxvk_d3d11.so build/android/sysroot/lib/libdxvk_dxgi.so; do
+          if [[ -n "$("$READELF" -lW "$so" | awk '\''$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}'\'')" ]]; then
+            NEED_DEPS=1
+            break
+          fi
+        done
+      fi
+      if [[ "$NEED_DEPS" -eq 1 ]]; then
         ./scripts/build_android_deps.sh
       fi
       ./scripts/build_android_apk.sh "$@"
@@ -208,7 +232,7 @@ else
 fi
 
 echo "=== [5/5] Copy output APK ==="
-BUILT_APK="$REPO_ROOT/build/android/spel2-android-debug.apk"
+BUILT_APK="$REPO_ROOT/build/android/spel2-android-built.apk"
 if [[ ! -f "$BUILT_APK" ]]; then
   echo "ERROR: expected APK not found at $BUILT_APK" >&2
   exit 1

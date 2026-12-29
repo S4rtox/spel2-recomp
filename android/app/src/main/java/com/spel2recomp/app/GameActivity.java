@@ -153,15 +153,24 @@ public class GameActivity extends SDLActivity implements InputManager.InputDevic
         return new GameSdlSurface(context);
     }
 
+    private boolean hasNativeLibrary(String libName) {
+        ClassLoader cl = getClassLoader();
+        if (cl instanceof dalvik.system.BaseDexClassLoader) {
+            if (((dalvik.system.BaseDexClassLoader) cl).findLibrary(libName) != null) {
+                return true;
+            }
+        }
+        String nativeDir = getApplicationInfo().nativeLibraryDir;
+        return nativeDir != null && new File(nativeDir, "lib" + libName + ".so").isFile();
+    }
+
     @Override
     protected String[] getLibraries() {
         List<String> libs = new ArrayList<>();
         libs.add("c++_shared");
         libs.add("SDL3");
 
-        String nativeDir = getApplicationInfo().nativeLibraryDir;
-        if (new File(nativeDir, "libfmod.so").isFile()
-                && new File(nativeDir, "libfmodstudio.so").isFile()) {
+        if (hasNativeLibrary("fmod") && hasNativeLibrary("fmodstudio")) {
             libs.add("fmod");
             libs.add("fmodstudio");
         } else if (debugLogging) {

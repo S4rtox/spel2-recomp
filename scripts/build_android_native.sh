@@ -55,6 +55,7 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DANDROID_ABI=arm64-v8a \
   -DANDROID_PLATFORM="android-$ANDROID_API" \
   -DANDROID_STL=c++_shared \
+  -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -104,4 +105,14 @@ done
 
 echo "  built SwARc runtime shared libs:"
 find "$BUILD_DIR/swarc" -maxdepth 4 -name 'librecomp_*.so' | sort | sed 's/^/    /'
+
+echo "  checking 16 KB ELF LOAD alignment:"
+for so in "$LIB_SPEL2" $(find "$BUILD_DIR/swarc" -maxdepth 4 -name 'librecomp_*.so' | sort); do
+  bad="$("$NDK_BIN/llvm-readelf" -lW "$so" | awk '$1=="LOAD" && $NF!="0x4000" && $NF!="0x8000" && $NF!="0x10000" && $NF!="0x20000" {print $NF}')"
+  if [[ -n "$bad" ]]; then
+    echo "ERROR: $so has LOAD segment alignment < 16 KB ($bad)" >&2
+    exit 1
+  fi
+done
+echo "  16 KB ELF alignment: OK (all native libs)"
 echo "=== [android-native] PASSED ==="
