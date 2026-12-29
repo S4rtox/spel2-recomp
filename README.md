@@ -63,13 +63,11 @@ All Mali-specific DXVK overrides and optimization (AFBC mutable-format drop, aut
 
 ## Prerequisites (What You Need)
 
-You don't need to know how to code or install any compilers, SDKs, Python, or Docker. Here is the full checklist:
-
 - **A 64-bit Windows 10/11 or Linux PC** with **~3 GB free disk space** (the build runs once on your PC, then you install the APK on your phone).
 - **The builder archive for your OS** from the [Releases](https://github.com/S4rtox/spel2-recomp/releases) page (`spel2-builder-win64.zip` for Windows or `spel2-builder-linux-x64.tar.gz` for Linux).
 - **Your legal Steam copy of *Spelunky 2*** (`Spel2.exe`). To find it in Steam: *Right-click **Spelunky 2** → **Manage** → **Browse local files***. (The SHA-256 is checked against [metadata/supported_builds.json](metadata/supported_builds.json).)
 - **FMOD Engine Android SDK (`2.02.xx`, `.tar.gz`)** — free download for sound/music. Create a free account at [fmod.com/download](https://www.fmod.com/download) → **FMOD Engine** → pick a **`2.02.xx`** version → download the **Android** `.tar.gz` archive (e.g., `fmodstudioapi20236android.tar.gz`). *(Optional: you can skip this and build silently with `--no-fmod`.)*
-- **An Android phone:** Android 10+ (API 29+), 64-bit `arm64-v8a`, Vulkan 1.1+. Built APKs are **non-debuggable release builds** with full **16 KB page-size support** for Android 15/16.
+- **An Android phone:** Android 10+ (API 29+), 64-bit `arm64-v8a`, Vulkan 1.1+.
 - **`adb`** *(optional)* — only needed if you prefer installing over USB from a terminal instead of copying the APK file directly to your phone.
 
 ## Quick Start — Android APK
