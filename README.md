@@ -61,58 +61,109 @@ All Mali-specific DXVK overrides and optimization (AFBC mutable-format drop, aut
 - **Performance Overlay:** **`Off`** during normal play; **`Basic FPS`** or **`Verbose Stats`** when profiling.
 - **Debug Logging:** **`Off`** by default (zero background logcat/pipe overhead unless built with `--debug` or enabled for bug reports).
 
-## Prerequisites
+## Prerequisites (What You Need)
 
-- **Docker** (Linux) or **Docker Desktop** (Windows, WSL 2 backend) with Docker Compose v2. No compilers, NDK, Ghidra, SDL3, or Python analysis packages are installed on the host.
-- Clone with submodules (`git clone --recursive ...`, or run `git submodule update --init --recursive` afterward) so `third_party/SwARc` is populated.
-- Your legal Steam copy of 64-bit Windows **`Spel2.exe`** (SHA-256 pinned in [metadata/supported_builds.json](metadata/supported_builds.json)).
-- Official **FMOD Engine Android SDK** (`.tar.gz` or extracted directory) from `fmod.com` matching `2.02.xx` (optional if passing `--no-fmod` / `-NoFmod` for a silent build).
-- **`adb`** for installing to an Android device (API 29+, `arm64-v8a`).
+You don't need to know how to code — everything runs inside Docker containers so you don't install compilers, Android Studio, or SDKs on your PC. Here is the full checklist:
+
+- **A Linux or Windows 10/11 PC** with **~15 GB free disk space** (the build runs once on your PC, then you install the APK on your phone).
+- **Git** — used to download this repo properly. *(Important: use `git clone --recursive`, **do not** use GitHub's "Download ZIP" button, because the ZIP skips the required `third_party/SwARc` submodule.)*
+- **Docker** (on Linux) or **Docker Desktop** (on Windows, with WSL 2 enabled) — includes Docker Compose v2 and handles all build tools automatically.
+- **Your legal Steam copy of *Spelunky 2*** (`Spel2.exe`). To find it in Steam: *Right-click **Spelunky 2** → **Manage** → **Browse local files***. (The SHA-256 is checked against [metadata/supported_builds.json](metadata/supported_builds.json).)
+- **FMOD Engine Android SDK (`2.02.xx`, `.tar.gz`)** — free download for sound/music. Create a free account at [fmod.com/download](https://www.fmod.com/download) → **FMOD Engine** → pick a **`2.02.xx`** version → download the **Android** `.tar.gz` archive (e.g., `fmodstudioapi20236android.tar.gz`). *(Optional: you can skip this and build silently with `--no-fmod` / `-NoFmod`.)*
+- **An Android phone:** Android 10+ (API 29+), 64-bit `arm64-v8a`, Vulkan 1.1+. Built APKs are **non-debuggable release builds** with full **16 KB page-size support** for Android 15/16.
+- **`adb`** *(optional)* — only needed if you prefer installing over USB from a terminal instead of copying the APK file directly to your phone.
 
 ## Quick Start — Android APK
 
-Build a signed local APK in one command:
+### Linux (Step by Step)
 
-```bash
-./scripts/build-android.sh \
-  --game-dir "/path/to/Spelunky 2" \
-  --fmod-sdk "/path/to/fmodstudioapi20236android.tar.gz" \
-  --out build/spel2-android.apk
-```
+1. **Install Git & Docker** (with Docker Compose v2) using your distro's package manager, and make sure Docker is running (`docker info` should succeed without permission errors).
+2. **Find your files:**
+   - Note your *Spelunky 2* Steam folder (usually `~/.local/share/Steam/steamapps/common/Spelunky 2`).
+   - Download the **FMOD Engine Android `2.02.xx` `.tar.gz`** from [fmod.com/download](https://www.fmod.com/download) (for example into `~/Downloads/`).
+3. **Download this repo (including submodules)** in a terminal:
+   ```bash
+   git clone --recursive https://github.com/S4rtox/spel2-recomp.git
+   cd spel2-recomp
+   ```
+4. **Build the APK** (replace the two paths below if yours are different; the **first build takes ~15–25 minutes** while Docker downloads and compiles the toolchain, later builds are much faster):
+   ```bash
+   ./scripts/build-android.sh \
+     --game-dir "$HOME/.local/share/Steam/steamapps/common/Spelunky 2" \
+     --fmod-sdk "$HOME/Downloads/fmodstudioapi20236android.tar.gz" \
+     --out build/spel2-android.apk
+   ```
+   > [!TIP]
+   > Add `--bundle-exe` if you want `Spel2.exe` embedded directly inside the APK (~620 MB all-in-one, no separate import step on your phone).
 
-Flags:
+5. **Install on your phone:**
+   - **Option A — Easiest (no ADB required):**
+     1. Connect your phone by USB and copy `build/spel2-android.apk` to your phone (and also copy `Spel2.exe` if you did *not* pass `--bundle-exe`).
+     2. Open your phone's **Files** app and tap `spel2-android.apk` to install (allow "Install unknown apps" if prompted).
+     3. Open **Spelunky 2 (Recomp)** and tap **Import Spel2.exe** to pick your copy *(skipped automatically if you used `--bundle-exe`)*.
+   - **Option B — Using ADB:**
+     ```bash
+     adb install --user 0 -r build/spel2-android.apk
+
+     # Only if you did NOT use --bundle-exe (you can also use the in-app picker instead):
+     adb shell mkdir -p /sdcard/Android/data/com.spel2recomp.app/files
+     adb push "$HOME/.local/share/Steam/steamapps/common/Spelunky 2/Spel2.exe" /sdcard/Android/data/com.spel2recomp.app/files/Spel2.exe
+
+     adb shell am start -n com.spel2recomp.app/.LauncherActivity
+     ```
+
+**Available Linux flags:**
 - `--bundle-exe` embeds `Spel2.exe` directly into APK assets (large APK, skips separate import).
-- `--debug` enables default debug logging and `[profile]` output to `adb logcat` (off by default).
+- `--debug` builds a debuggable APK with default logging and `[profile]` output to `adb logcat` (off by default).
 - `--no-fmod` builds without FMOD libraries (silent fallback).
 - `--skip-build-images` skips checking/building missing Docker images.
 - `--allow-unknown-build` proceeds even if `Spel2.exe` SHA-256 differs from `metadata/supported_builds.json`.
 
-### Windows (PowerShell / CMD) 
+---
+
+### Windows (PowerShell / CMD — Step by Step)
 > [!NOTE]
 > I built it in linux, idk if this fully works, should work tho
 
-Use `scripts\build-android.cmd` (works in both PowerShell and Command Prompt without changing execution policy) or `.\scripts\build-android.ps1`:
+1. **Install the two tools:**
+   - **Git for Windows** ([git-scm.com/download/win](https://git-scm.com/download/win)) — default installer options are fine.
+   - **Docker Desktop for Windows** ([docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/)) — keep **Use WSL 2** checked. After installing, **open Docker Desktop and wait until it says "Engine running"**.
+2. **Find your files:**
+   - In Steam: *Right-click **Spelunky 2** → **Manage** → **Browse local files*** and note the folder path (usually `C:\Program Files (x86)\Steam\steamapps\common\Spelunky 2`).
+   - Download the **FMOD Engine Android `2.02.xx` `.tar.gz`** from [fmod.com/download](https://www.fmod.com/download) (usually saves to your `Downloads` folder).
+3. **Open PowerShell** (press the Windows key, type `PowerShell`, hit Enter) and download the repo with submodules:
+   ```powershell
+   git clone --recursive https://github.com/S4rtox/spel2-recomp.git
+   cd spel2-recomp
+   ```
+4. **Build the APK** (replace the two paths below if yours are different; **first build takes ~15–25 minutes**):
+   ```powershell
+   .\scripts\build-android.cmd `
+     -GameDir "C:\Program Files (x86)\Steam\steamapps\common\Spelunky 2" `
+     -FmodSdk "$env:USERPROFILE\Downloads\fmodstudioapi20236android.tar.gz" `
+     -Out "build\spel2-android.apk"
+   ```
+   *(Works in both PowerShell and Command Prompt without changing execution policy. You can also run `.\scripts\build-android.ps1` directly.)*
+   > [!TIP]
+   > Add `-BundleExe` to embed `Spel2.exe` directly inside the APK (~620 MB all-in-one, no separate import step on your phone).
 
-```powershell
-.\scripts\build-android.cmd `
-  -GameDir "C:\Program Files (x86)\Steam\steamapps\common\Spelunky 2" `
-  -FmodSdk "C:\path\to\fmodstudioapi20236android.tar.gz" `
-  -Out "build\spel2-android.apk"
-```
+5. **Install on your phone:**
+   - **Option A — Easiest (no ADB required):**
+     1. Connect your phone by USB and copy `build\spel2-android.apk` to your phone (plus `Spel2.exe` if you did *not* pass `-BundleExe`).
+     2. Open your phone's **Files** app and tap `spel2-android.apk` to install (allow "Install unknown apps" if prompted).
+     3. Open **Spelunky 2 (Recomp)** and tap **Import Spel2.exe** *(skipped automatically if you used `-BundleExe`)*.
+   - **Option B — Using ADB:**
+     ```powershell
+     adb install --user 0 -r build\spel2-android.apk
 
-Flags mirror the bash script: `-BundleExe`, `-DebugBuild`, `-NoFmod`, `-SkipBuildImages`, `-AllowUnknownBuild`. For direct container commands on Windows, use `.\scripts\dk.ps1 <dev|ghidra|android> <cmd...>`. A `.gitattributes` file keeps LF line endings for all scripts, patches, and sources executed inside the Linux Docker containers.
+     # Only if you did NOT use -BundleExe:
+     adb shell mkdir -p /sdcard/Android/data/com.spel2recomp.app/files
+     adb push "C:\Program Files (x86)\Steam\steamapps\common\Spelunky 2\Spel2.exe" /sdcard/Android/data/com.spel2recomp.app/files/Spel2.exe
 
-Install and supply `Spel2.exe`:
+     adb shell am start -n com.spel2recomp.app/.LauncherActivity
+     ```
 
-```bash
-adb install --user 0 -r build/spel2-android.apk
-
-# Either import Spel2.exe via the in-app picker, or push via ADB:
-adb shell mkdir -p /sdcard/Android/data/com.spel2recomp.app/files
-adb push "/path/to/Spelunky 2/Spel2.exe" /sdcard/Android/data/com.spel2recomp.app/files/Spel2.exe
-
-adb shell am start -n com.spel2recomp.app/.LauncherActivity
-```
+**Available Windows flags:** `-BundleExe`, `-DebugBuild`, `-NoFmod`, `-SkipBuildImages`, `-AllowUnknownBuild`. For direct container commands on Windows, use `.\scripts\dk.ps1 <dev|ghidra|android> <cmd...>`. A `.gitattributes` file keeps LF line endings for all scripts, patches, and sources executed inside the Linux Docker containers.
 
 ## Quick Start — Desktop Linux
 
