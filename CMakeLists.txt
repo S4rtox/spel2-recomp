@@ -60,7 +60,7 @@ if(TARGET spel2_lifted)
     find_library(ANDROID_DXVK_D3D11 dxvk_d3d11 PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
     find_library(ANDROID_DXVK_DXGI dxvk_dxgi PATHS "${SPEL2_ANDROID_SYSROOT}/lib" NO_DEFAULT_PATH REQUIRED)
 
-    add_library(spel2 SHARED ${SPEL2_RUNTIME_SOURCES})
+    add_library(spel2 SHARED ${SPEL2_RUNTIME_SOURCES} src/android_jni.cpp)
     target_include_directories(spel2 PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/src"
       "${SPEL2_ANDROID_SYSROOT}/include"

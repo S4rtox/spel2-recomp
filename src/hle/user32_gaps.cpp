@@ -64,6 +64,7 @@ HLE64(kDll, GetMonitorInfoA, 2) {
               g_display_h > 0 ? g_display_h : 720};
   WinRect work = mon;
 
+#ifndef __ANDROID__
   if (OnMainThread()) {
     EnsureSdlVideo();
     SDL_DisplayID primary = SDL_GetPrimaryDisplay();
@@ -79,6 +80,7 @@ HLE64(kDll, GetMonitorInfoA, 2) {
       }
     }
   }
+#endif
 
   WinMonitorInfo mi{};
   mi.cbSize = cb;

@@ -1,0 +1,46 @@
+diff --git a/platforms/win32/src/win32/user32_window.cpp b/platforms/win32/src/win32/user32_window.cpp
+--- a/platforms/win32/src/win32/user32_window.cpp
++++ b/platforms/win32/src/win32/user32_window.cpp
+@@ -796,7 +796,11 @@ void UpdateFullscreen(uint32_t hwnd) {
+     std::lock_guard<std::recursive_mutex> l(g_mu);
+     Window* w = Win(hwnd);
+     if (!w || !w->sdl) return;
++#ifdef __ANDROID__
++    want = !w->destroyed;
++#else
+     want = FullscreenPolicy() != F::Window && CoversScreen(*w);
++#endif
+     ScreenFor(*w, &sw, &sh);
+     if (want == w->fullscreen && (!want || (w->fs_w == sw && w->fs_h == sh))) return;
+     w->fullscreen = want;
+@@ -842,8 +846,10 @@ void UpdateFullscreen(uint32_t hwnd) {
+     else
+       std::fprintf(stderr, "user32: window %X fullscreen for a %dx%d screen\n", hwnd, sw, sh);
+   } else {
++#ifndef __ANDROID__
+     SDL_SetWindowFullscreen(sdl, false);
+     SDL_SetWindowSize(sdl, ToPoints(sdl, cw), ToPoints(sdl, ch));
++#endif
+   }
+ }
+ 
+@@ -1185,7 +1191,9 @@ void SetWindowMode(uint32_t hwnd, int w, int h) {
+     win->mode_h = h;
+     sdl = win->fullscreen ? nullptr : win->sdl;
+   }
++#ifndef __ANDROID__
+   if (sdl && w) SDL_SetWindowSize(sdl, ToPoints(sdl, w), ToPoints(sdl, h));
++#endif
+   UpdateFullscreen(hwnd);
+ }
+ 
+@@ -1588,7 +1596,9 @@ void ApplyRect(uint32_t hwnd, int x, int y, int w, int h, bool move, bool size)
+     // a fullscreen one the screen's.
+     sdl = win->mode_w || win->fullscreen ? nullptr : win->sdl;
+   }
++#ifndef __ANDROID__
+   if (sdl && sized) SDL_SetWindowSize(sdl, ToPoints(sdl, cw), ToPoints(sdl, ch));
++#endif
+   if (moved || sized) UpdateFullscreen(hwnd);
+   if (sized) Send(hwnd, WM_SIZE, 0, MkLparam(cw, ch));
+   if (moved) Send(hwnd, WM_MOVE, 0, MkLparam(x, y));

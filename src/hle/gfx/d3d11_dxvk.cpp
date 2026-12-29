@@ -319,6 +319,43 @@ inline bool VerboseShaders() {
 }
 
 std::atomic<uint32_t> g_gpu_vendor_id{0};
+std::atomic<int> g_vsync_override{-1};
+std::once_flag g_vsync_init_once;
+
+int ParseVsyncEnv() {
+  const char* e = std::getenv("SPEL2_VSYNC");
+  if (!e || !*e) return -1;
+  if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
+      std::strcmp(e, "OFF") == 0) {
+    return 0;
+  }
+  if (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0 ||
+      std::strcmp(e, "ON") == 0) {
+    return 1;
+  }
+  return -1;
+}
+
+inline int VsyncOverride() {
+  std::call_once(g_vsync_init_once, [] {
+    int env_mode = ParseVsyncEnv();
+    if (g_vsync_override.load(std::memory_order_relaxed) == -1 && env_mode >= 0) {
+      g_vsync_override.store(env_mode, std::memory_order_relaxed);
+    }
+  });
+  return g_vsync_override.load(std::memory_order_relaxed);
+}
+
+extern "C" void spel2_set_vsync_mode(int mode) {
+  int clamped = (mode < 0) ? -1 : (mode > 0 ? 1 : 0);
+  int prev = g_vsync_override.exchange(clamped, std::memory_order_relaxed);
+  if (prev != clamped) {
+    std::fprintf(stderr, "[dxgi] VSync override -> %s\n",
+                 clamped < 0 ? "auto (game default)"
+                             : (clamped == 0 ? "off (SyncInterval=0)"
+                                             : "on (SyncInterval=1)"));
+  }
+}
 
 inline bool AutoDiscardEnabled() {
   static const int override_val = [] {
@@ -1739,7 +1776,10 @@ HLE64(kDxgiDll, __dxgi_sc_present, kCdecl) {
     DumpBackbufferBmp(sc, upcoming);
   }
   uint64_t present_t0 = ProfileEnabled() ? NowNs() : 0;
-  HRESULT hr = sc->Present(uint32_t(Arg(c, 1)), uint32_t(Arg(c, 2)));
+  uint32_t sync_interval = uint32_t(Arg(c, 1));
+  const int vsync_ov = VsyncOverride();
+  if (vsync_ov >= 0) sync_interval = uint32_t(vsync_ov);
+  HRESULT hr = sc->Present(sync_interval, uint32_t(Arg(c, 2)));
   if (ProfileEnabled()) {
     uint64_t present_t1 = NowNs();
     if (g_prof_win_start_ns == 0) {
@@ -1906,6 +1946,10 @@ HLE64(kDxgiDll, __dxgi_sc_resize_buffers, kCdecl) {
   const uint32_t w = uint32_t(Arg(c, 2));
   const uint32_t h = uint32_t(Arg(c, 3));
   const uint32_t fmt = uint32_t(Arg(c, 4));
+  if (w == 0 || h == 0) {
+    std::fprintf(stderr, "[dxgi] SwapChain ResizeBuffers(%ux%u, fmt=%u) ignored/kept\n", w, h, fmt);
+    return kSOk;
+  }
   std::fprintf(stderr, "[dxgi] SwapChain %ux%u (fmt=%u) [ResizeBuffers]\n", w, h, fmt);
   return uint32_t(sc->ResizeBuffers(uint32_t(Arg(c, 1)), w, h, DXGI_FORMAT(fmt),
                                     uint32_t(Arg(c, 5))));

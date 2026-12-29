@@ -68,6 +68,8 @@ void PrintUsage(const char* argv0) {
                "  --data-dir <dir>     Writable save/config directory (sets XDG_DATA_HOME)\n"
                "  --dxbc-cache <path>  Path to precompiled DXBC shader cache (sets SPEL2_DXBC_CACHE)\n"
                "  --desktop <WxH>      Override reported desktop resolution (sets SPEL2_DESKTOP)\n"
+               "  --vsync <auto|on|off> Override DXGI Present SyncInterval (sets SPEL2_VSYNC)\n"
+               "  --deadzone <0..50>   Radial controller stick deadzone %% (sets SPEL2_DEADZONE)\n"
                "  --args <str>         Guest command-line arguments\n",
                argv0);
 }
@@ -90,6 +92,8 @@ int main(int argc, char** argv)
   std::string data_dir;
   std::string dxbc_cache;
   std::string desktop_size;
+  std::string vsync_mode;
+  std::string deadzone_pct;
   std::string game_args;
 
   for (int i = 1; i < argc; ++i) {
@@ -107,6 +111,10 @@ int main(int argc, char** argv)
       dxbc_cache = argv[++i];
     } else if (arg == "--desktop" && i + 1 < argc) {
       desktop_size = argv[++i];
+    } else if (arg == "--vsync" && i + 1 < argc) {
+      vsync_mode = argv[++i];
+    } else if (arg == "--deadzone" && i + 1 < argc) {
+      deadzone_pct = argv[++i];
     } else if (arg == "--args" && i + 1 < argc) {
       game_args = argv[++i];
     } else {
@@ -148,6 +156,12 @@ int main(int argc, char** argv)
   }
   if (!desktop_size.empty()) {
     setenv("SPEL2_DESKTOP", desktop_size.c_str(), 1);
+  }
+  if (!vsync_mode.empty()) {
+    setenv("SPEL2_VSYNC", vsync_mode.c_str(), 1);
+  }
+  if (!deadzone_pct.empty()) {
+    setenv("SPEL2_DEADZONE", deadzone_pct.c_str(), 1);
   }
 
   if (exe_path.empty()) {

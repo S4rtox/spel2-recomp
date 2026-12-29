@@ -10,7 +10,9 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -169,6 +171,89 @@ bool g_gamepad_init = false;
 PadSlot g_pads[4];
 std::set<SDL_JoystickID> g_xinput_claimed_ids;
 
+std::atomic<int> g_deadzone_pct{0};
+std::once_flag g_deadzone_init_once;
+std::atomic<bool> g_touch_enabled{false};
+std::atomic<uint32_t> g_touch_buttons{0};
+std::atomic<uint32_t> g_touch_axes{0};
+std::atomic<uint32_t> g_touch_triggers{0};
+std::atomic<bool> g_has_physical_pad{false};
+
+WinXInputGamepad g_slot0_last{};
+uint32_t g_slot0_packet = 0;
+
+int StickDeadzonePct() {
+  std::call_once(g_deadzone_init_once, [] {
+    if (const char* e = std::getenv("SPEL2_DEADZONE"); e && *e) {
+      int v = std::atoi(e);
+      v = std::clamp(v, 0, 50);
+      g_deadzone_pct.store(v, std::memory_order_relaxed);
+    }
+  });
+  return g_deadzone_pct.load(std::memory_order_relaxed);
+}
+
+void ApplyRadialDeadzone(int16_t& x, int16_t& y, int dz_pct) {
+  if (dz_pct <= 0) return;
+  const float dz = float(std::clamp(dz_pct, 0, 50)) / 100.0f;
+  const float fx = float(x) / 32767.0f;
+  const float fy = float(y) / 32767.0f;
+  const float mag = std::sqrt(fx * fx + fy * fy);
+  if (mag <= dz) {
+    x = 0;
+    y = 0;
+    return;
+  }
+  const float scaled = std::min(1.0f, (mag - dz) / (1.0f - dz));
+  const float factor = scaled / mag;
+  x = int16_t(std::clamp(int(std::lround(fx * factor * 32767.0f)), -32767, 32767));
+  y = int16_t(std::clamp(int(std::lround(fy * factor * 32767.0f)), -32767, 32767));
+}
+
+WinXInputGamepad SampleTouchGamepad() {
+  WinXInputGamepad g{};
+  const uint32_t btns = g_touch_buttons.load(std::memory_order_relaxed);
+  const uint32_t axes = g_touch_axes.load(std::memory_order_relaxed);
+  const uint32_t trigs = g_touch_triggers.load(std::memory_order_relaxed);
+  g.wButtons = uint16_t(btns & 0xFFFFu);
+  g.bLeftTrigger = uint8_t(trigs & 0xFFu);
+  g.bRightTrigger = uint8_t((trigs >> 8) & 0xFFu);
+  g.sThumbLX = int16_t(uint16_t(axes & 0xFFFFu));
+  g.sThumbLY = int16_t(uint16_t((axes >> 16) & 0xFFFFu));
+  return g;
+}
+
+extern "C" void spel2_set_stick_deadzone(int pct) {
+  int clamped = std::clamp(pct, 0, 50);
+  int prev = g_deadzone_pct.exchange(clamped, std::memory_order_relaxed);
+  if (prev != clamped) {
+    std::fprintf(stderr, "[input] stick deadzone -> %d%%\n", clamped);
+  }
+}
+
+extern "C" void spel2_touch_set_enabled(bool enabled) {
+  bool prev = g_touch_enabled.exchange(enabled, std::memory_order_relaxed);
+  if (!enabled && prev) {
+    g_touch_buttons.store(0, std::memory_order_relaxed);
+    g_touch_axes.store(0, std::memory_order_relaxed);
+    g_touch_triggers.store(0, std::memory_order_relaxed);
+  }
+}
+
+extern "C" void spel2_touch_set_state(uint32_t buttons, int16_t lx, int16_t ly,
+                                      uint8_t lt, uint8_t rt) {
+  g_touch_buttons.store(buttons & 0xFFFFu, std::memory_order_relaxed);
+  const uint32_t packed_axes =
+      uint32_t(uint16_t(lx)) | (uint32_t(uint16_t(ly)) << 16);
+  g_touch_axes.store(packed_axes, std::memory_order_relaxed);
+  const uint32_t packed_trigs = uint32_t(lt) | (uint32_t(rt) << 8);
+  g_touch_triggers.store(packed_trigs, std::memory_order_relaxed);
+}
+
+extern "C" bool spel2_has_physical_gamepad() {
+  return g_has_physical_pad.load(std::memory_order_relaxed);
+}
+
 uint32_t MaxPadSlots() {
   static const uint32_t n = [] {
     const char* e = std::getenv("SPEL2_SINGLE_PAD");
@@ -195,6 +280,15 @@ void RefreshPadsLocked() {
     }
   }
 
+  bool any_pad = false;
+  for (const PadSlot& p : g_pads) {
+    if (p.gp) {
+      any_pad = true;
+      break;
+    }
+  }
+  g_has_physical_pad.store(any_pad, std::memory_order_relaxed);
+
   const auto now = std::chrono::steady_clock::now();
   static std::chrono::steady_clock::time_point last_scan{};
   static bool scanned_once = false;
@@ -216,12 +310,14 @@ void RefreshPadsLocked() {
         g_pads[s].gp = gp;
         g_pads[s].id = ids[i];
         g_xinput_claimed_ids.insert(ids[i]);
+        any_pad = true;
         std::fprintf(stderr, "[input] XInput slot %u <- SDL gamepad '%s' (id=%u)\n",
                      s, SDL_GetGamepadName(gp), unsigned(ids[i]));
       }
       break;
     }
   }
+  g_has_physical_pad.store(any_pad, std::memory_order_relaxed);
   SDL_free(ids);
 }
 
@@ -263,6 +359,11 @@ WinXInputGamepad SampleGamepad(SDL_Gamepad* gp) {
   g.sThumbLY = ReadStick(gp, SDL_GAMEPAD_AXIS_LEFTY, true);
   g.sThumbRX = ReadStick(gp, SDL_GAMEPAD_AXIS_RIGHTX, false);
   g.sThumbRY = ReadStick(gp, SDL_GAMEPAD_AXIS_RIGHTY, true);
+  const int dz = StickDeadzonePct();
+  if (dz > 0) {
+    ApplyRadialDeadzone(g.sThumbLX, g.sThumbLY, dz);
+    ApplyRadialDeadzone(g.sThumbRX, g.sThumbRY, dz);
+  }
   return g;
 }
 
@@ -274,7 +375,31 @@ HLE64(kXInputDll, XInputGetState, 2) {
   std::lock_guard<std::mutex> l(g_xinput_mu);
   RefreshPadsLocked();
   PadSlot& p = g_pads[idx];
-  if (!p.gp) return kErrorDeviceNotConnected;
+  const bool touch_on = (idx == 0) && g_touch_enabled.load(std::memory_order_relaxed);
+  if (!p.gp && !touch_on) return kErrorDeviceNotConnected;
+
+  if (idx == 0) {
+    WinXInputGamepad gp{};
+    if (p.gp) gp = SampleGamepad(p.gp);
+    if (touch_on) {
+      const WinXInputGamepad t = SampleTouchGamepad();
+      gp.wButtons |= t.wButtons;
+      gp.bLeftTrigger = std::max(gp.bLeftTrigger, t.bLeftTrigger);
+      gp.bRightTrigger = std::max(gp.bRightTrigger, t.bRightTrigger);
+      if (t.sThumbLX != 0 || t.sThumbLY != 0) {
+        gp.sThumbLX = t.sThumbLX;
+        gp.sThumbLY = t.sThumbLY;
+      }
+    }
+    if (std::memcmp(&gp, &g_slot0_last, sizeof(gp)) != 0) {
+      g_slot0_last = gp;
+      ++g_slot0_packet;
+    }
+    WinXInputState st{g_slot0_packet, gp};
+    std::memcpy(GPtr(out), &st, sizeof(st));
+    return kErrorSuccess;
+  }
+
   WinXInputGamepad gp = SampleGamepad(p.gp);
   if (std::memcmp(&gp, &p.last, sizeof(gp)) != 0) {
     p.last = gp;
