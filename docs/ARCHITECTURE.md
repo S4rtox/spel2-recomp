@@ -49,4 +49,13 @@ build/               Ephemeral machine outputs (ignored by Git; includes build/g
 
 - **39-bit VA Clamping (`src/hle/memory_39bit.cpp`):** Clamp high `VirtualAlloc` `lpAddress` hints (> 512 GiB ceiling) so `Spel2.exe`'s 7–8 TiB heap reservation hints resolve safely inside Android ARM64's 39-bit VA space.
 - **Audio (`src/hle/fmod_bridge.cpp`):** Link user-supplied FMOD Engine ARM64 `.so` binaries (or WASAPI → SDL3 Audio if M1 shows static linkage) and guard against muted startup SFX/music mixer buses against `local.cfg`.
-- **Input (`src/hle/input_sdl3.cpp`):** Map SDL3 gamepad/keyboard input to XInput/RawInput with a `single_pad` guard against duplicate controller registration.
+- **Input (`src/hle/input_sdl3.cpp`):** Map SDL3 gamepad/keyboard input to XInput/RawInput with a `single_pad` guard against duplicate controller registration, live radial deadzone, and slot-0 virtual touch gamepad merging.
+
+## Optional Post-M7 On-Device JIT Path (Cranelift / `iced-x86`)
+
+For stock *Spelunky 2* (`5.13 MiB` real x86-64 `.text`, `11,239` lifted functions, `0` fatal decode errors), **build-time AOT static lifting via SwARc is strictly preferable** to on-device JIT: it avoids runtime compilation stutter, lowers memory footprint on Android, and benefits from cross-TU ThinLTO (`-O3 -flto=thin`).
+
+If future work ever needs to execute unseen dynamic code paths (for example, unmapped indirect-call targets in an uncaptured game state or third-party native mod DLLs loaded at runtime), an optional post-M7 fallback JIT can follow the `espi0207/mewdroid-duo` / `sp00nznet/pcrecomp` architecture:
+- Decode the missing x86-64 basic block on demand with `iced-x86` (Rust) or Zydis.
+- Lower guest register/flag state (`recomp::Ctx`) to ARM64 machine code via Cranelift's `cranelift-jit` backend, reusing `Dispatch` to jump back into AOT-lifted functions and HLE thunks.
+- Gate behind an explicit opt-in build flag so default clean-room APKs keep zero JIT/W^X requirements.

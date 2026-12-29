@@ -79,8 +79,8 @@ Catalog of all **general (cross-platform)**, **Android universal (ARM64)**, and 
   - Computes `--desktop <scaledW>x720` from `Display.getRealMetrics()` preserving phone aspect ratio (e.g., `2756×1268` → `1564×720`) so users get sharp full-width output without defaulting to 3.5 MP across dozens of render targets. In-game settings still expose native resolution.
 - **High-refresh-rate display mode & dynamic mode list (`GameActivity.java`, `src/hle/gfx/d3d11_dxvk.cpp`):**
   - `requestMaxRefreshRate()` selects the highest-Hz `Display.Mode` at current physical dimensions via `preferredDisplayModeId`; `AndroidDisplayModes()` reports the real display `refresh_rate`.
-- **Windowed DXVK swapchain workaround (`src/main.cpp`, `d3d11_dxvk.cpp`):**
-  - Uses windowed swapchain semantics on Android to avoid fullscreen mode-switch churn while `GameActivity` handles sticky immersive layout and landscape orientation.
+- **Windowed DXVK swapchain & locked Android fullscreen (`src/main.cpp`, `d3d11_dxvk.cpp`, `patches/swarc/0013-android-lock-fullscreen.patch`, `src/hle/user32_gaps.cpp`):**
+  - Uses windowed DXVK swapchain semantics on Android while locking SwARc's SDL fullscreen state (`UpdateFullscreen`, `SetWindowMode`, `ApplyRect`) and keeping `GetMonitorInfoA` aligned with `--desktop`, preventing mode-switch churn when toggling fullscreen in-game. `GameActivity` handles sticky immersive layout, landscape orientation, and display cutout safe-area mode.
 - **Swapchain & VSync configuration (`src/main.cpp` generated `dxvk.conf`):**
   - `dxgi.numBackBuffers = 3`, `dxgi.maxFrameLatency = 2`, `dxgi.tearFree = True`, `dxvk.numCompilerThreads = 2`.
   - `dxgi.syncInterval` is intentionally **omitted** so the in-game VSync toggle controls `FIFO_KHR` (120 Hz locked) when ON and tear-free `MAILBOX_KHR` when OFF.
@@ -133,4 +133,6 @@ All Arm Mali–specific workarounds are strictly gated on Vulkan `vendorID == 0x
 | `SPEL2_D3D11_MANIFEST` / `SPEL2_D3D11_MANIFEST_FRAME` | Writes a JSON D3D11 call/state manifest for the selected frame. |
 | `SPEL2_FORCE_AUDIO` | Overrides muted or zero-volume FMOD buses for debugging. |
 | `SPEL2_SINGLE_PAD` | `1` caps XInput enumeration to slot 0 (duplicate-player guard). |
+| `SPEL2_VSYNC` | `auto` / `on` (`1`) / `off` (`0`) overrides `IDXGISwapChain::Present` `SyncInterval` live (also exposed in native Android settings). |
+| `SPEL2_DEADZONE` | `0`–`50` sets radial controller stick deadzone percentage with smooth rescaling (also live via JNI). |
 | `DXVK_CONFIG_FILE` | Path to `dxvk.conf` (auto-generated on Android under `<data-dir>/spel2/dxvk.conf` if unset). |
