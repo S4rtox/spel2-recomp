@@ -1,6 +1,13 @@
 # `spel2-recomp`
 
-A clean-room, **Bring-Your-Own-Copy** static recompiler and native runtime builder for the DRM-free 64-bit Windows Steam build of *Spelunky 2* (`Spel2.exe`), targeting **desktop Linux** and **Android ARM64**.
+A clean-room, **Bring-Your-Own-Legal-Copy** static recompiler and native runtime builder for the Windows Steam build of *Spelunky 2* (`Spel2.exe`), targeting **desktop Linux** and **Android ARM64**.
+
+> [!NOTE]
+> **DISCLAIMER**
+> 
+> This is a fully AI Slop project(as per the disclaimer below)(wouldnt be surprised if most arent). It does run well in my devices, and doesnt seem to be too expensive to run, but I cannot say that I made or even fully understand how the code functions, I did guide it through with some references from other ports, made the overall plan of implementation, and tested and went through the whole cycle of the trial and error in my phone, but thats as much as I did, not proud of it but it functions, is performant, and I just wanted to play spelunky in my non-snapdragon device without going to the hurdle of researching for emulators that dont blow up my phone given the lack of good drivers, but havent really tried them either.
+> 
+> I wasnt planning on making it public but a friend convinced me to it. Also yeah some parts of the readme are AI assisted(I aint writing all that explanation). Probably will go through the roadmap I decided IF I actually plan to use the features added (like modding).
 
 > [!IMPORTANT]
 > **Builder Only — Zero Game or Proprietary Bytes:** This repository contains **no** game executables, assets, shaders, lifted C++ code, compiled APKs/libraries, or FMOD SDK binaries. You must supply your own legal Steam copy of *Spelunky 2* and download the official FMOD Engine Android ARM64 SDK from `fmod.com`. All lifting, shader precompilation, cross-compilation, and packaging run locally inside Docker.
@@ -17,12 +24,12 @@ A clean-room, **Bring-Your-Own-Copy** static recompiler and native runtime build
 ## Performance
 
 > [!NOTE]
-> **Why high resolution & High Visual Effects are heavy on mobile:** *Spelunky 2* renders through a multi-pass D3D11 lighting, glow, bloom, and liquid pipeline. Raising **Visual Effects** from **Low** to **High** in heavy biomes (such as Volcana or Tide Pool) jumps the per-frame render-target count from `~11–16` passes (`5` clears) up to **`42` render-target switches (`9` clears)** per frame. At full native phone resolutions (e.g., `2756×1268`, ~3.5 MP), pixel fillrate and tile-memory bandwidth scale quadratically across all of those passes — even with AFBC, `ImmConstBuf` UBO promotion, flush batching, and automatic `DiscardView`. Because of this, **Low Visual Effects** (`<vfx>0</vfx>`) and **720p Native Aspect** are set as the Android first-launch defaults for smooth high-FPS play out of the box.
+> **Why high resolution & High Visual Effects are heavy on mobile(AI explanations):** *Spelunky 2* renders through a multi-pass D3D11 lighting, glow, bloom, and liquid pipeline. Raising **Visual Effects** from **Low** to **High** in heavy biomes (such as Volcana or Tide Pool) jumps the per-frame render-target count from `~11–16` passes (`5` clears) up to **`42` render-target switches (`9` clears)** per frame. At full native phone resolutions (e.g., `2756×1268`, ~3.5 MP), pixel fillrate and tile-memory bandwidth scale quadratically across all of those passes — even with AFBC, `ImmConstBuf` UBO promotion, flush batching, and automatic `DiscardView`. Because of this, **Low Visual Effects** (`<vfx>0</vfx>`) and **720p Native Aspect** are set as the Android first-launch defaults for smooth high-FPS play out of the box.
 
 > [!WARNING]
 > **Hardware Testing Disclaimer:** These benchmarks were measured **only on the hardware currently owned by me** (POCO X8 Pro, POCO F3, and an RTX 4070 Mobile Linux laptop). No other phones have been tested yet, so performance, thermals, and Vulkan driver behavior on other SoCs/GPUs may vary.
 
-Measured with the optimizations documented in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md):
+Measured with the optimizations documented(AI MADE) in [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md):
 
 | Platform | GPU / Driver | Resolution / Preset | Performance |
 | --- | --- | --- | --- |
@@ -31,9 +38,9 @@ Measured with the optimizations documented in [docs/OPTIMIZATIONS.md](docs/OPTIM
 | POCO X8 Pro | Dimensity 8500-Ultra / Mali-G720 MC8 (`49.1.0`, Vulkan `1.3.278`) | Native `2756×1268` Low / High (Volcana) | **120.6 FPS** / **73–82 FPS** (`disc=27`, `submits=2.0`) |
 | POCO F3 | Snapdragon 870 / Adreno 650 (stock `512.502.0`, Vulkan `1.1.128`) | `720p` Low / Native Low / Native High | **121 FPS** / **~90 FPS** / **~60 FPS** |
 
-All Mali-specific DXVK overrides (AFBC mutable-format drop, auto `DiscardView`, barrier/float flags, `useRawSsbo`) are strictly vendor-gated to Arm Mali (`vendorID == 0x13B5`) so non-Mali GPUs (such as Qualcomm Adreno) run conformant Vulkan paths without crashes or flickering.
+All Mali-specific DXVK overrides and optimization (AFBC mutable-format drop, auto `DiscardView`, barrier/float flags, `useRawSsbo`) are strictly vendor-gated to Arm Mali (`vendorID == 0x13B5`) so non-Mali GPUs (such as Qualcomm Adreno) run conformant Vulkan paths without crashes or flickering.
 
-## Recommended Settings
+## Recommended Settings(based on my own runs)
 
 ### In-Game Settings
 - **Visual Effects:** **`Low`** (default on Android first launch) for locked 120 FPS across most devices. **`Normal`** or **`High`** runs smoothly at `720p` on flagship SoCs (e.g., 132–134 FPS on POCO X8 Pro) or at native resolution on high-end GPUs (`73–82 FPS` in Volcana High on POCO X8 Pro).
@@ -73,7 +80,9 @@ Flags:
 - `--skip-build-images` skips checking/building missing Docker images.
 - `--allow-unknown-build` proceeds even if `Spel2.exe` SHA-256 differs from `metadata/supported_builds.json`.
 
-### Windows (PowerShell / CMD)
+### Windows (PowerShell / CMD) 
+> [!NOTE]
+> I built it in linux, idk if this fully works, should work tho
 
 Use `scripts\build-android.cmd` (works in both PowerShell and Command Prompt without changing execution policy) or `.\scripts\build-android.ps1`:
 
